@@ -1,0 +1,638 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+use tracing::{info, warn};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
+};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HMENU,
+    IDI_APPLICATION, LoadIconW, MB_ICONERROR, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
+};
+use windows::core::{BOOL, PCWSTR, s, w};
+use zhuyin_core::{BinaryDict, EngineConfig, ImeEngine, InputMode, KeyCode, KeyEvent, UserDict};
+use zhuyin_ipc::{
+    IpcClient, IpcRequest, IpcResponse, LEGACY_PIPE_NAME, PIPE_NAME, run_pipe_server,
+};
+use zhuyin_ui::{CandidateWindow, UiAction};
+
+const TRAY_CLASS: PCWSTR = w!("SwiftBopoTrayHost");
+const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+const WM_IPC_DISPATCH: u32 = WM_APP + 2;
+
+const CMD_TOGGLE_INPUT_MODE: usize = 1000;
+const CMD_TOGGLE_SPACE_MODE: usize = 1001;
+const CMD_TOGGLE_FUZZY: usize = 1002;
+const CMD_TOGGLE_AUTOPAIR: usize = 1003;
+const CMD_SAVE_USER_DICT: usize = 1004;
+const CMD_EXIT: usize = 1099;
+
+#[derive(Parser)]
+#[command(
+    name = "zhuyin-server",
+    about = "SwiftBopo輸入法 background decoding engine, Direct2D UI, and Named Pipe IPC server"
+)]
+struct Cli {
+    /// Path to compiled mmap dictionary (.bin). Auto-discovers next to executable if omitted.
+    #[arg(short, long)]
+    dict: Option<PathBuf>,
+    /// Path to user learning dictionary JSON (defaults to %LOCALAPPDATA%\SwiftBopo\user_dict.json)
+    #[arg(long)]
+    user_dict: Option<PathBuf>,
+}
+
+fn resolve_dict_path(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for rel in ["data\\zhuyin.bin", "zhuyin.bin", "data\\compiled\\zhuyin.bin"] {
+            let cand = dir.join(rel);
+            if cand.exists() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from("data/compiled/zhuyin.bin")
+}
+
+fn show_error_dialog(msg: &str) {
+    let wide_msg: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
+    let wide_title: Vec<u16> = "SwiftBopo輸入法 啟動失敗"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(wide_msg.as_ptr()),
+            PCWSTR(wide_title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+struct PendingIpcJob {
+    req: IpcRequest,
+    reply_tx: mpsc::Sender<(IpcResponse, bool)>,
+}
+
+struct ServerApp {
+    engine: RefCell<ImeEngine>,
+    ui: CandidateWindow,
+    config_path: PathBuf,
+    job_queue: Arc<Mutex<Vec<PendingIpcJob>>>,
+    wm_taskbar_created: u32,
+    active_client_id: Cell<u64>,
+}
+
+fn default_app_data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("SwiftBopo")
+}
+
+/// One-time migration of config.json and user_dict.json from legacy `%LOCALAPPDATA%\GboardZhuyinPC`
+/// so users keep their learned personal dictionary and preferences after the SwiftBopo rename.
+fn migrate_legacy_app_data(target_dir: &Path) {
+    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return;
+    };
+    let legacy_dir = base.join("GboardZhuyinPC");
+    if !legacy_dir.exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(target_dir);
+    for file in ["config.json", "user_dict.json"] {
+        let src = legacy_dir.join(file);
+        let dst = target_dir.join(file);
+        if src.exists() && !dst.exists() {
+            if std::fs::copy(&src, &dst).is_ok() {
+                info!("Migrated legacy {} to {}", src.display(), dst.display());
+            }
+        }
+    }
+}
+
+fn load_config(path: &Path) -> EngineConfig {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_config(path: &Path, cfg: &EngineConfig) {
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn main() -> Result<()> {
+    // Enable Per-Monitor DPI Awareness V2 before creating any windows or Direct2D factories
+    zhuyin_ui::enable_per_monitor_dpi_awareness();
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "zhuyin_server=info".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    // Hot-reload handoff: politely ask any existing instance (new or legacy pipe) to save & exit
+    let mut signaled_prev = false;
+    for pipe in [PIPE_NAME, LEGACY_PIPE_NAME] {
+        if IpcClient::new(pipe).send(&IpcRequest::Shutdown).is_ok() {
+            signaled_prev = true;
+        }
+    }
+    if signaled_prev {
+        info!("Signaled previous zhuyin-server instance to shut down; waiting for handoff...");
+        thread::sleep(Duration::from_millis(180));
+    }
+
+    // If our TSF TIP is registered in HKLM, ensure it is enabled in the current user's Win+Space list
+    ensure_user_tip_enabled();
+
+    let app_dir = default_app_data_dir();
+    migrate_legacy_app_data(&app_dir);
+    let config_path = app_dir.join("config.json");
+    let user_dict_path = cli
+        .user_dict
+        .unwrap_or_else(|| app_dir.join("user_dict.json"));
+
+    let dict_path = resolve_dict_path(cli.dict);
+    let dict = match BinaryDict::open_mmap(&dict_path)
+        .with_context(|| format!("找不到詞庫檔：{}", dict_path.display()))
+    {
+        Ok(d) => Arc::new(d),
+        Err(e) => {
+            show_error_dialog(&format!("{e:#}"));
+            return Err(e);
+        }
+    };
+    info!(
+        "Loaded mmap dictionary ({} Zhuyin entries, {} English words, {} bigrams)",
+        dict.entry_count(),
+        dict.english_count(),
+        dict.bigram_count()
+    );
+
+    let config = load_config(&config_path);
+    let user_dict = UserDict::load_or_create(&user_dict_path);
+    let engine = ImeEngine::new(dict, user_dict, config);
+    let ui = CandidateWindow::create()?;
+    let job_queue: Arc<Mutex<Vec<PendingIpcJob>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let app = Box::new(ServerApp {
+        engine: RefCell::new(engine),
+        ui,
+        config_path,
+        job_queue: job_queue.clone(),
+        wm_taskbar_created,
+        active_client_id: Cell::new(0),
+    });
+    let app_ptr = Box::into_raw(app);
+
+    // Wire mouse clicks on the floating UI directly into the engine on the GUI thread
+    unsafe {
+        let app_ref = &*app_ptr;
+        let ptr_addr = app_ptr as usize;
+        app_ref.ui.set_action_callback(move |action| {
+            let app = &*(ptr_addr as *const ServerApp);
+            let resp = match action {
+                UiAction::SelectCandidate(idx) => app.engine.borrow_mut().select_candidate(idx),
+                UiAction::ToggleGrid => app.engine.borrow_mut().handle_key(KeyEvent {
+                    code: KeyCode::Tab,
+                    shift: false,
+                    ctrl: false,
+                    alt: false,
+                }),
+                UiAction::SetToneFilter(t) => app.engine.borrow_mut().set_tone_filter(t),
+            };
+            app.ui.update_state(&resp.ui);
+        });
+    }
+
+    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(tray_wnd_proc),
+        hInstance: hinstance,
+        lpszClassName: TRAY_CLASS,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassW(&wc);
+    }
+
+    let tray_hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            TRAY_CLASS,
+            w!("SwiftBopo Server"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            Some(HMENU::default()),
+            Some(hinstance),
+            None,
+        )
+    }?;
+    unsafe {
+        SetWindowLongPtrW(tray_hwnd, GWLP_USERDATA, app_ptr as isize);
+    }
+
+    register_tray_icon(tray_hwnd);
+
+    // Spawn Named Pipe IPC listener threads for both the primary SwiftBopo pipe and the legacy
+    // GboardZhuyinPcIpc alias so already-running apps with the pre-rename DLL mapped in memory
+    // continue working seamlessly without restarting every app or rebooting Windows.
+    let hwnd_raw = tray_hwnd.0 as usize;
+    for pipe_name in [PIPE_NAME, LEGACY_PIPE_NAME] {
+        let ipc_queue = job_queue.clone();
+        thread::spawn(move || {
+            info!("Listening on Named Pipe: {pipe_name}");
+            let res = run_pipe_server(pipe_name, move |req| {
+                let (tx, rx) = mpsc::channel();
+                if let Ok(mut q) = ipc_queue.lock() {
+                    q.push(PendingIpcJob { req, reply_tx: tx });
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        WM_IPC_DISPATCH,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+                rx.recv().unwrap_or((IpcResponse::Ack, false))
+            });
+            if let Err(e) = res {
+                warn!("IPC server loop ({pipe_name}) exited with error: {e}");
+            }
+        });
+    }
+
+    // Main Win32 UI & Tray message loop
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    unregister_tray_icon(tray_hwnd);
+    unsafe {
+        let app_ref = &*app_ptr;
+        let _ = app_ref.engine.borrow_mut().save_user_dict();
+        save_config(&app_ref.config_path, app_ref.engine.borrow().config());
+        let _ = DestroyWindow(tray_hwnd);
+        drop(Box::from_raw(app_ptr));
+    }
+    info!("zhuyin-server shut down cleanly.");
+    Ok(())
+}
+
+fn dispatch_ipc_jobs(hwnd: HWND, app: &ServerApp) {
+    let jobs = {
+        let mut guard = match app.job_queue.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        std::mem::take(&mut *guard)
+    };
+
+    for job in jobs {
+        let (resp, should_exit) = match job.req {
+            IpcRequest::Ping => (
+                IpcResponse::Pong {
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                },
+                false,
+            ),
+            IpcRequest::TestKey { event } => {
+                let handled = app.engine.borrow().will_handle_key(&event);
+                (IpcResponse::TestKey { handled }, false)
+            }
+            IpcRequest::KeyEvent { event, client_id } => {
+                if client_id != 0 {
+                    app.active_client_id.set(client_id);
+                }
+                let r = app.engine.borrow_mut().handle_key(event);
+                app.ui.update_state(&r.ui);
+                (IpcResponse::Engine(r), false)
+            }
+            IpcRequest::SetMode { mode } => {
+                let mut eng = app.engine.borrow_mut();
+                if eng.mode() != mode {
+                    eng.set_mode(mode);
+                    let r = eng.reset();
+                    app.ui.update_state(&r.ui);
+                }
+                (IpcResponse::Ack, false)
+            }
+            IpcRequest::UpdateCaret {
+                x,
+                y,
+                height,
+                client_id,
+            } => {
+                let active = app.active_client_id.get();
+                if client_id == 0 || active == 0 || active == client_id {
+                    app.ui.set_caret_pos(x, y, height);
+                }
+                (IpcResponse::Ack, false)
+            }
+            IpcRequest::FocusChanged { focused, client_id } => {
+                if focused {
+                    if client_id != 0 {
+                        app.active_client_id.set(client_id);
+                    }
+                } else {
+                    let active = app.active_client_id.get();
+                    if client_id == 0 || active == 0 || active == client_id {
+                        app.active_client_id.set(0);
+                        let r = app.engine.borrow_mut().reset();
+                        app.ui.update_state(&r.ui);
+                        let _ = app.engine.borrow_mut().save_user_dict();
+                    }
+                }
+                (IpcResponse::Ack, false)
+            }
+            IpcRequest::Reset { client_id } => {
+                let active = app.active_client_id.get();
+                if client_id == 0 || active == 0 || active == client_id {
+                    let r = app.engine.borrow_mut().reset();
+                    app.ui.update_state(&r.ui);
+                    (IpcResponse::Engine(r), false)
+                } else {
+                    (IpcResponse::Ack, false)
+                }
+            }
+            IpcRequest::GetConfig => (
+                IpcResponse::Config(app.engine.borrow().config().clone()),
+                false,
+            ),
+            IpcRequest::UpdateConfig { config } => {
+                save_config(&app.config_path, &config);
+                *app.engine.borrow_mut().config_mut() = config;
+                (IpcResponse::Ack, false)
+            }
+            IpcRequest::Shutdown => (IpcResponse::Ack, true),
+        };
+
+        let _ = job.reply_tx.send((resp, should_exit));
+        if should_exit {
+            unsafe {
+                PostQuitMessage(0);
+                let _ = PostMessageW(Some(hwnd), WM_DESTROY, WPARAM(0), LPARAM(0));
+            }
+            break;
+        }
+    }
+}
+
+fn register_tray_icon(hwnd: HWND) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY_CALLBACK,
+        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        ..Default::default()
+    };
+    let tip: Vec<u16> = "SwiftBopo輸入法 (背景核心)".encode_utf16().collect();
+    let len = tip.len().min(nid.szTip.len() - 1);
+    nid.szTip[..len].copy_from_slice(&tip[..len]);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+fn unregister_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+fn ensure_user_tip_enabled() {
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\CTF\TIP\{E4A7B312-9C51-4F8A-B612-8D3C7E5A9104}"),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let _ = RegCloseKey(hkey);
+            type InstallLayoutOrTipFn = unsafe extern "system" fn(PCWSTR, u32) -> BOOL;
+            if let Ok(hmod) = LoadLibraryW(w!("input.dll"))
+                && let Some(proc) = GetProcAddress(hmod, s!("InstallLayoutOrTip"))
+            {
+                let func: InstallLayoutOrTipFn = std::mem::transmute(proc);
+                let _ = func(
+                    w!("0404:{E4A7B312-9C51-4F8A-B612-8D3C7E5A9104}{7B2F4D90-3A8E-41C5-9E71-2C6F8A4D3E19}"),
+                    0,
+                );
+            }
+        }
+    }
+}
+
+fn show_tray_menu(hwnd: HWND, app: &ServerApp) {
+    let mode = app.engine.borrow().mode();
+    let cfg = app.engine.borrow().config().clone();
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let mode_label = if mode == InputMode::Zhuyin {
+            w!("目前模式：【注音】— 點擊切換為英文 (Shift)")
+        } else {
+            w!("目前模式：【英文】— 點擊切換為注音 (Shift)")
+        };
+        let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_INPUT_MODE, mode_label);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let space_flag = if !cfg.space_as_first_tone {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        let fuzzy_flag = if cfg.fuzzy.an_ang || cfg.fuzzy.adjacent_key_typo {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        let pair_flag = if cfg.auto_pair_brackets {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | space_flag,
+            CMD_TOGGLE_SPACE_MODE,
+            w!("智慧空白鍵（空白鍵確認首選／一聲免按）"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | fuzzy_flag,
+            CMD_TOGGLE_FUZZY,
+            w!("模糊音與鄰近鍵智慧容錯"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | pair_flag,
+            CMD_TOGGLE_AUTOPAIR,
+            w!("括號自動成對（「」『』（））"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_SAVE_USER_DICT,
+            w!("立即儲存個人自學習詞庫"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, w!("結束背景解碼伺服器"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ServerApp;
+    match msg {
+        WM_IPC_DISPATCH => {
+            if !ptr.is_null() {
+                dispatch_ipc_jobs(hwnd, unsafe { &*ptr });
+            }
+            LRESULT(0)
+        }
+        WM_TRAY_CALLBACK => {
+            if lparam.0 as u32 == WM_RBUTTONUP && !ptr.is_null() {
+                show_tray_menu(hwnd, unsafe { &*ptr });
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            if !ptr.is_null() {
+                let app = unsafe { &*ptr };
+                let cmd = wparam.0 & 0xFFFF;
+                match cmd {
+                    CMD_TOGGLE_INPUT_MODE => {
+                        let r = app.engine.borrow_mut().handle_key(KeyEvent {
+                            code: KeyCode::ShiftTap,
+                            shift: false,
+                            ctrl: false,
+                            alt: false,
+                        });
+                        app.ui.update_state(&r.ui);
+                    }
+                    CMD_TOGGLE_SPACE_MODE => {
+                        let mut eng = app.engine.borrow_mut();
+                        let cur = eng.config().space_as_first_tone;
+                        eng.config_mut().space_as_first_tone = !cur;
+                        save_config(&app.config_path, eng.config());
+                    }
+                    CMD_TOGGLE_FUZZY => {
+                        let mut eng = app.engine.borrow_mut();
+                        let enable = !eng.config().fuzzy.adjacent_key_typo;
+                        eng.config_mut().fuzzy.an_ang = enable;
+                        eng.config_mut().fuzzy.en_eng = enable;
+                        eng.config_mut().fuzzy.zh_z = enable;
+                        eng.config_mut().fuzzy.ch_c = enable;
+                        eng.config_mut().fuzzy.sh_s = enable;
+                        eng.config_mut().fuzzy.adjacent_key_typo = enable;
+                        save_config(&app.config_path, eng.config());
+                    }
+                    CMD_TOGGLE_AUTOPAIR => {
+                        let mut eng = app.engine.borrow_mut();
+                        let cur = eng.config().auto_pair_brackets;
+                        eng.config_mut().auto_pair_brackets = !cur;
+                        save_config(&app.config_path, eng.config());
+                    }
+                    CMD_SAVE_USER_DICT => {
+                        let _ = app.engine.borrow_mut().save_user_dict();
+                    }
+                    CMD_EXIT => unsafe {
+                        PostQuitMessage(0);
+                    },
+                    _ => {}
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => {
+            if !ptr.is_null() {
+                let app = unsafe { &*ptr };
+                if app.wm_taskbar_created != 0 && msg == app.wm_taskbar_created {
+                    // Re-register tray icon if Explorer shell starts/restarts after zhuyin-server at boot
+                    register_tray_icon(hwnd);
+                    return LRESULT(0);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}

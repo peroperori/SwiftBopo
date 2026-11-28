@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zhuyin-core",
+    "crates/zhuyin-dict-builder",
+    "crates/zhuyin-ipc",
+    "crates/zhuyin-ui",
+    "crates/zhuyin-server",
+    "crates/zhuyin-sandbox",
+    "crates/zhuyin-tsf-dll",
+]
+exclude = ["crates/zhuyin-installer"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["SwiftBopo Contributors"]
+
+[workspace.dependencies]
+zhuyin-core = { path = "crates/zhuyin-core" }
+zhuyin-ipc = { path = "crates/zhuyin-ipc" }
+zhuyin-ui = { path = "crates/zhuyin-ui" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+memmap2 = "0.9"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+clap = { version = "4.5", features = ["derive"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows = "0.61"
+windows-core = "0.61"

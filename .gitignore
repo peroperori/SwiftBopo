@@ -1,0 +1,10 @@
+/target
+/dist
+**/*.rs.bk
+*.pdb
+data/raw_gboard/*.apk
+data/raw_gboard/*.zip
+data/raw_gboard/*.pak
+data/compiled/*.bin
+*.log
+user_dict.json
