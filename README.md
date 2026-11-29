@@ -20,58 +20,81 @@
 
 ## 快速開始
 
+### 1. 下載與安裝（Windows 10 / 11 x64）
+
+前往 **[Releases 頁面](https://github.com/peroperori/SwiftBopo/releases)** 下載最新版本，依需求選擇以下任一種方式：
+
+- **標準安裝版（推薦）：`SwiftBopo-Setup-x64.exe`**
+  1. 下載並雙擊執行 `SwiftBopo-Setup-x64.exe`（請同意系統管理員權限請求）。
+  2. 點擊「安裝」，程式將自動完成詞庫安裝、Windows 輸入法註冊、開機自動啟動與開始功能表捷徑。
+- **免安裝綠色試用版：`SwiftBopo-v1.1.0-win64-portable.zip`**
+  - 無須系統管理員權限，也不會更動系統輸入法設定。解壓縮後直接雙擊 `zhuyin-sandbox.exe`，即可在獨立測試視窗中體驗完整打字、選字與主題外觀功能。
+
+### 2. 切換與基本操作
+
+安裝完成後，按下 `Win + 空白鍵`（或點擊工作列右下角輸入法圖示）切換至 **「SwiftBopo輸入法」** 即可開始使用：
+
+| 操作情境 | 按鍵／方式 | 說明 |
+| :--- | :--- | :--- |
+| **一聲免按空白鍵** | 直接連續輸入注音 | 例如輸入 `ㄉㄚㄐㄧㄚㄏㄠ` 後按 `空白鍵` 或 `Enter` 直接上屏「大家好」 |
+| **首音簡拼** | 只打聲母／首碼 | 例如 `ㄉㄐㄏ` →「大家好」、`ㄊㄐㄉ` →「台積電」 |
+| **進入選字／網格** | 任一方向鍵 / `Tab` | 按 `←` `→` `↑` `↓` 選詞、`1～9` 直選；`Tab` 或 `↓` 展開多列網格 |
+| **事後聲調篩選** | `F1～F6` 或滑鼠點擊 | 在選字窗內依一聲～輕聲快速過濾候選字 |
+| **中英切換／送出英文** | `Shift` | 切換中／英文模式；組字中途輕按 `Shift` 直接將已打按鍵以英文上屏 |
+| **注音符號直出** | `Ctrl + Enter` | 將組字中的注音符號直接上屏（如 `ㄅ`、`ㄏㄏ`） |
+| **全形標點與符號** | `` ` `` / `[` `]` `'` | `` ` `` 開啟完整全形符號選單；`[` 自動成對「」並游標置中；`Shift`/`Ctrl` + `, . / ;` 輸出全形標點 |
+
+### 3. 自訂個人偏好、詞彙與外觀
+
+透過以下任一方式即可開啟 **SwiftBopo 設定視窗**（所有變更即時生效並自動儲存）：
+- **雙擊**工作列右下角（系統匣）的 SwiftBopo 圖示
+- **右鍵點擊**系統匣圖示 →「開啟設定視窗...」
+- 從 Windows 開始功能表開啟 **「SwiftBopo輸入法設定」**
+
+您可以在設定視窗中調整空白鍵模式、8 組模糊音開關、新增優先度 `1～9` 的專屬字詞，或自訂選字視窗配色、字體大小與透明度。
+
+### 4. 解除安裝
+
+前往 Windows「**設定 → 應用程式 → 已安裝的應用程式**」找到 **SwiftBopo輸入法** 即可移除；或重新執行 `SwiftBopo-Setup-x64.exe` 並點擊「解除安裝」。
+
+---
+
+<details>
+<summary>開發者從原始碼建置與除錯指南</summary>
+
 ### 1. 建置二進位詞庫 (`data/compiled/zhuyin.bin`)
 
-使用開源台灣注音基礎詞庫 + 現代台灣詞庫與中英混輸詞表快速建置：
-
 ```powershell
+# 使用開源台灣注音基礎詞庫快速建置
 .\scripts\fetch_gboard_packs.ps1 -DownloadBaseLexicon -Build
-```
 
-若手邊有新版 **Gboard APK** 或從 Android / AVD 匯出的 **Gboard Superpacks (`hmm` / `delight5`)**：
-
-```powershell
-# 檢視與擷取 Gboard APK
+# 若手邊有 Gboard APK 或從已 root 的 Android 裝置 / AVD 拉取 Superpacks
 .\scripts\fetch_gboard_packs.ps1 -FromApk "data\raw_gboard\gboard.apk" -Build
-
-# 或從已 root 的 Android 裝置 / AVD 模擬器透過 adb 直接拉取
 .\scripts\fetch_gboard_packs.ps1 -FromAdb -Build
 ```
 
 ### 2. 執行獨立模擬測試台（免系統管理員、免註冊 TSF）
 
 ```powershell
-# 執行自動化台灣語料準確率與延遲評測集
 cargo run --release -p zhuyin-sandbox -- benchmark
-
-# 啟動即時 Direct2D 懸浮選字窗 GUI 模擬測試台（直接體驗完整打字、網格展開與聲調篩選）
 cargo run --release -p zhuyin-sandbox -- gui
-
-# 啟動終端機互動式解碼除錯 REPL
 cargo run --release -p zhuyin-sandbox -- cli
 ```
 
-### 3. 使用正式安裝包（推薦一般使用者）
-
-執行打包腳本即可產出單一執行檔 Windows 安裝程式與免安裝綠色版：
+### 3. 打包正式安裝檔與綠色版
 
 ```powershell
 .\scripts\build_installer.ps1
 ```
 
-產出位於 `dist\` 目錄：
-- **`dist\SwiftBopo-Setup-x64.exe`**：單檔圖形化 Windows 安裝程式（內含 UAC 權限請求、16 萬詞條詞庫、自動註冊 TSF 輸入法、開機自啟、開始功能表捷徑，以及 Windows「應用程式與功能」解除安裝登錄；亦支援 `--silent` / `--uninstall` 參數）。
-- **`dist\SwiftBopo-v1.1.0-win64-portable.zip`**：免系統管理員綠色試用包，解壓後直接雙擊 `zhuyin-sandbox.exe` 即可體驗完整打字與 Direct2D 選字視窗。
+產出位於 `dist\` 目錄（`SwiftBopo-Setup-x64.exe`、`SwiftBopo-v1.1.0-win64-portable.zip`、`SHA256SUMS.txt`）。安裝程式亦支援 `--silent` 與 `--uninstall` 參數。
 
-### 4. 開發者手動安裝與熱更新（需系統管理員權限）
+### 4. 開發者手動註冊 TSF 與熱更新（需系統管理員權限）
 
 ```powershell
-# 編譯並註冊 TSF DLL + 啟動背景 zhuyin-server
-.\scripts\install_dev.ps1
-
-# 開發期間修改引擎或 UI 後，免登出 Windows 熱更新背景伺服器
-.\scripts\reload_server.ps1
-
-# 解除安裝 TSF DLL
-.\scripts\uninstall_dev.ps1
+.\scripts\install_dev.ps1    # 編譯並註冊 TSF DLL + 啟動背景 zhuyin-server
+.\scripts\reload_server.ps1  # 免登出 Windows 熱更新背景伺服器
+.\scripts\uninstall_dev.ps1  # 解除安裝 TSF DLL
 ```
+
+</details>
