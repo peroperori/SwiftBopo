@@ -12,9 +12,8 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
-    ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
+    FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
@@ -35,6 +34,7 @@ pub const LEGACY_PIPE_NAME: &str = r"\\.\pipe\GboardZhuyinPcIpc";
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const PIPE_POOL_SIZE: usize = 8;
 const SERVER_IO_TIMEOUT_MS: u32 = 500;
+const CLIENT_IO_TIMEOUT_MS: u32 = 800;
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -83,6 +83,7 @@ pub enum IpcRequest {
     },
     GetConfig,
     UpdateConfig { config: EngineConfig },
+    OpenSettings,
     Shutdown,
 }
 
@@ -173,15 +174,26 @@ impl IpcClient {
         }
     }
 
-    /// Perform a single request/response round-trip with short timeout so host apps never block.
+    /// Perform a single request/response round-trip with bounded overlapped I/O timeouts
+    /// so host applications can never freeze if the server is stalled or restarting.
     pub fn send(&self, req: &IpcRequest) -> Result<IpcResponse, IpcError> {
         let wide = to_wide_null(&self.pipe_name);
         let handle = self.connect_pipe(&wide)?;
+        let event = match unsafe { CreateEventW(None, true, false, None) } {
+            Ok(ev) => ev,
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(IpcError::Win32(e));
+            }
+        };
         let res = (|| {
-            write_frame(handle, req)?;
-            read_frame::<IpcResponse>(handle)
+            write_frame_overlapped(handle, event, req, CLIENT_IO_TIMEOUT_MS)?;
+            read_frame_overlapped::<IpcResponse>(handle, event, CLIENT_IO_TIMEOUT_MS)
         })();
         unsafe {
+            let _ = CloseHandle(event);
             let _ = CloseHandle(handle);
         }
         res
@@ -197,7 +209,7 @@ impl IpcClient {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    FILE_FLAG_OVERLAPPED,
                     None,
                 )
             };
@@ -334,9 +346,10 @@ fn write_frame_overlapped<T: Serialize>(
     if payload.len() > MAX_FRAME_BYTES {
         return Err(IpcError::FrameTooLarge(payload.len()));
     }
-    let len_bytes = (payload.len() as u32).to_le_bytes();
-    write_all_overlapped(handle, event, &len_bytes, timeout_ms)?;
-    write_all_overlapped(handle, event, &payload, timeout_ms)?;
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&payload);
+    write_all_overlapped(handle, event, &frame, timeout_ms)?;
     Ok(())
 }
 
@@ -613,5 +626,38 @@ mod tests {
         let ack = client.send(&IpcRequest::Shutdown).unwrap();
         assert!(matches!(ack, IpcResponse::Ack));
         server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn client_times_out_instead_of_hanging_on_stalled_server() {
+        let pipe = format!(r"\\.\pipe\SwiftBopoStallTest_{}", std::process::id());
+        let srv_pipe = pipe.clone();
+        let server = thread::spawn(move || {
+            run_pipe_server(&srv_pipe, |req| match req {
+                IpcRequest::Ping => {
+                    // Simulate a stalled handler longer than CLIENT_IO_TIMEOUT_MS
+                    thread::sleep(Duration::from_millis(1400));
+                    (IpcResponse::Ack, false)
+                }
+                IpcRequest::Shutdown => (IpcResponse::Ack, true),
+                _ => (IpcResponse::Ack, false),
+            })
+        });
+
+        thread::sleep(Duration::from_millis(60));
+        let client = IpcClient::new(&pipe);
+        let t0 = Instant::now();
+        let res = client.send(&IpcRequest::Ping);
+        let elapsed = t0.elapsed();
+        assert!(res.is_err(), "stalled server should trigger client timeout");
+        assert!(
+            elapsed < Duration::from_millis(1300),
+            "client should return promptly on timeout, took {elapsed:?}"
+        );
+
+        // Give the stalled handler time to finish, then cleanly shut down the server
+        thread::sleep(Duration::from_millis(700));
+        let _ = client.send(&IpcRequest::Shutdown);
+        let _ = server.join();
     }
 }

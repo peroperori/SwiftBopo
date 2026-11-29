@@ -2,7 +2,7 @@
 ; Can be compiled with `iscc installer\setup.iss` if Inno Setup 6 is installed.
 
 #define MyAppName "SwiftBopo輸入法"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "SwiftBopo Project"
 #define MyAppExeName "zhuyin-server.exe"
 
@@ -18,6 +18,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 OutputDir=..\dist
 OutputBaseFilename=SwiftBopo-InnoSetup-x64
+SetupIconFile=..\icon\swiftbopo.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -35,6 +37,7 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\SwiftBopo輸入法背景服務"; Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\SwiftBopo輸入法設定"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--settings"
 Name: "{group}\SwiftBopo輸入法獨立測試台 (Sandbox)"; Filename: "{app}\zhuyin-sandbox.exe"; Parameters: "gui"
 Name: "{group}\解除安裝 {#MyAppName}"; Filename: "{uninstallexe}"
 

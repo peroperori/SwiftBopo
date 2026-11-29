@@ -9,33 +9,44 @@ use std::thread;
 use std::time::Duration;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_BINARY,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HMENU,
-    IDI_APPLICATION, LoadIconW, MB_ICONERROR, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, HICON, HMENU, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
+    LR_SHARED, LoadIconW, LoadImageW, MB_ICONERROR, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
+    RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetMenuDefaultItem,
+    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
+    WNDCLASSW,
 };
 use windows::core::{BOOL, PCWSTR, s, w};
-use zhuyin_core::{BinaryDict, EngineConfig, ImeEngine, InputMode, KeyCode, KeyEvent, UserDict};
+use zhuyin_core::{
+    BinaryDict, CustomDict, EngineConfig, ImeEngine, InputMode, KeyCode, KeyEvent, UserDict,
+};
 use zhuyin_ipc::{
     IpcClient, IpcRequest, IpcResponse, LEGACY_PIPE_NAME, PIPE_NAME, run_pipe_server,
 };
-use zhuyin_ui::{CandidateWindow, UiAction};
+use zhuyin_ui::{CandidateWindow, SettingsAction, SettingsSnapshot, SettingsWindow, UiAction};
 
 const TRAY_CLASS: PCWSTR = w!("SwiftBopoTrayHost");
+const SETTINGS_CTL_CLASS: PCWSTR = w!("SwiftBopoSettingsCtl");
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_IPC_DISPATCH: u32 = WM_APP + 2;
+const WM_SETTINGS_ACTION: u32 = WM_APP + 3;
+const WM_SETTINGS_CMD: u32 = WM_APP + 4;
 
+const CMD_OPEN_SETTINGS: usize = 999;
 const CMD_TOGGLE_INPUT_MODE: usize = 1000;
 const CMD_TOGGLE_SPACE_MODE: usize = 1001;
 const CMD_TOGGLE_FUZZY: usize = 1002;
@@ -55,6 +66,9 @@ struct Cli {
     /// Path to user learning dictionary JSON (defaults to %LOCALAPPDATA%\SwiftBopo\user_dict.json)
     #[arg(long)]
     user_dict: Option<PathBuf>,
+    /// Open the SwiftBopo settings window (wakes an already-running server instance if present)
+    #[arg(long)]
+    settings: bool,
 }
 
 fn resolve_dict_path(explicit: Option<PathBuf>) -> PathBuf {
@@ -95,13 +109,404 @@ struct PendingIpcJob {
     reply_tx: mpsc::Sender<(IpcResponse, bool)>,
 }
 
+enum SettingsCommand {
+    Show,
+    SyncSnapshot(SettingsSnapshot),
+    SetCustomStatus(String),
+    Shutdown,
+}
+
+struct SettingsCtlState {
+    settings: SettingsWindow,
+    cmd_queue: Arc<Mutex<Vec<SettingsCommand>>>,
+}
+
+/// Runs `SettingsWindow` on its own dedicated STA Win32 UI thread so switching to SwiftBopo TSF
+/// inside the settings EDIT boxes (e.g. custom priority words) never re-enters and deadlocks
+/// the main `ImeEngine` + `WM_IPC_DISPATCH` thread.
+struct SettingsThreadHandle {
+    ctl_hwnd_raw: usize,
+    cmd_queue: Arc<Mutex<Vec<SettingsCommand>>>,
+    join_handle: RefCell<Option<thread::JoinHandle<()>>>,
+}
+
+impl SettingsThreadHandle {
+    fn spawn(
+        initial: SettingsSnapshot,
+        dict: Arc<BinaryDict>,
+        tray_hwnd_raw: usize,
+        action_queue: Arc<Mutex<Vec<SettingsAction>>>,
+    ) -> Result<Self> {
+        let cmd_queue: Arc<Mutex<Vec<SettingsCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let worker_cmds = cmd_queue.clone();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<usize, String>>();
+
+        let join_handle = thread::Builder::new()
+            .name("swiftbopo-settings-ui".into())
+            .spawn(move || {
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+
+                let init_res = (|| -> Result<(HWND, *mut SettingsCtlState)> {
+                    let settings = SettingsWindow::create(initial)?;
+                    let lookup_dict = Arc::clone(&dict);
+                    settings.set_lookup_reading_callback(move |word: &str| {
+                        lookup_dict.lookup_word_reading(word).map(|syls| {
+                            syls.into_iter()
+                                .map(|s| s.to_zhuyin_string())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                    });
+
+                    let post_actions = action_queue.clone();
+                    settings.set_action_callback(move |action| {
+                        if let Ok(mut q) = post_actions.lock() {
+                            q.push(action);
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(tray_hwnd_raw as *mut _)),
+                                WM_SETTINGS_ACTION,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
+
+                    let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
+                    let wc = WNDCLASSW {
+                        lpfnWndProc: Some(settings_ctl_wnd_proc),
+                        hInstance: hinstance,
+                        lpszClassName: SETTINGS_CTL_CLASS,
+                        ..Default::default()
+                    };
+                    unsafe {
+                        let _ = RegisterClassW(&wc);
+                    }
+                    let ctl_hwnd = unsafe {
+                        CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            SETTINGS_CTL_CLASS,
+                            w!("SwiftBopo Settings Controller"),
+                            WINDOW_STYLE(0),
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(HWND_MESSAGE),
+                            Some(HMENU::default()),
+                            Some(hinstance),
+                            None,
+                        )
+                    }?;
+
+                    let state_ptr = Box::into_raw(Box::new(SettingsCtlState {
+                        settings,
+                        cmd_queue: worker_cmds,
+                    }));
+                    unsafe {
+                        SetWindowLongPtrW(ctl_hwnd, GWLP_USERDATA, state_ptr as isize);
+                    }
+                    Ok((ctl_hwnd, state_ptr))
+                })();
+
+                match init_res {
+                    Ok((ctl_hwnd, state_ptr)) => {
+                        let _ = ready_tx.send(Ok(ctl_hwnd.0 as usize));
+
+                        let mut msg = MSG::default();
+                        while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() } {
+                            unsafe {
+                                let state_ref = &*state_ptr;
+                                if !state_ref.settings.intercept_message(&msg) {
+                                    let _ = TranslateMessage(&msg);
+                                    DispatchMessageW(&msg);
+                                }
+                            }
+                        }
+
+                        unsafe {
+                            SetWindowLongPtrW(ctl_hwnd, GWLP_USERDATA, 0);
+                            let _ = DestroyWindow(ctl_hwnd);
+                            drop(Box::from_raw(state_ptr));
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("{e:#}")));
+                    }
+                }
+
+                if com_ok {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            })
+            .context("Failed to spawn settings UI thread")?;
+
+        let ctl_hwnd_raw = ready_rx
+            .recv()
+            .context("Settings UI thread exited before initialization")?
+            .map_err(|e| anyhow::anyhow!("SettingsWindow init failed: {e}"))?;
+
+        Ok(Self {
+            ctl_hwnd_raw,
+            cmd_queue,
+            join_handle: RefCell::new(Some(join_handle)),
+        })
+    }
+
+    fn send_cmd(&self, cmd: SettingsCommand) {
+        if let Ok(mut q) = self.cmd_queue.lock() {
+            q.push(cmd);
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(self.ctl_hwnd_raw as *mut _)),
+                WM_SETTINGS_CMD,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    fn show(&self) {
+        self.send_cmd(SettingsCommand::Show);
+    }
+
+    fn sync_snapshot(&self, snapshot: SettingsSnapshot) {
+        self.send_cmd(SettingsCommand::SyncSnapshot(snapshot));
+    }
+
+    fn set_custom_status(&self, msg: impl Into<String>) {
+        self.send_cmd(SettingsCommand::SetCustomStatus(msg.into()));
+    }
+
+    fn shutdown(&self) {
+        self.send_cmd(SettingsCommand::Shutdown);
+        if let Some(handle) = self.join_handle.borrow_mut().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+unsafe extern "system" fn settings_ctl_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_SETTINGS_CMD {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SettingsCtlState;
+        if !ptr.is_null() {
+            let state = unsafe { &*ptr };
+            let cmds = {
+                let mut guard = match state.cmd_queue.lock() {
+                    Ok(g) => g,
+                    Err(_) => return LRESULT(0),
+                };
+                std::mem::take(&mut *guard)
+            };
+            for cmd in cmds {
+                match cmd {
+                    SettingsCommand::Show => state.settings.show(),
+                    SettingsCommand::SyncSnapshot(snap) => state.settings.sync_snapshot(snap),
+                    SettingsCommand::SetCustomStatus(msg) => state.settings.set_custom_status(msg),
+                    SettingsCommand::Shutdown => unsafe {
+                        PostQuitMessage(0);
+                    },
+                }
+            }
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
 struct ServerApp {
     engine: RefCell<ImeEngine>,
     ui: CandidateWindow,
+    settings: SettingsThreadHandle,
     config_path: PathBuf,
     job_queue: Arc<Mutex<Vec<PendingIpcJob>>>,
+    settings_action_queue: Arc<Mutex<Vec<SettingsAction>>>,
     wm_taskbar_created: u32,
     active_client_id: Cell<u64>,
+}
+
+fn build_settings_snapshot(engine: &ImeEngine) -> SettingsSnapshot {
+    SettingsSnapshot {
+        config: engine.config().clone(),
+        custom_words: engine.custom_dict().entries().to_vec(),
+        learned_word_count: engine.user_dict().word_count(),
+        autostart_enabled: is_autostart_enabled(),
+    }
+}
+
+fn sync_settings_window(app: &ServerApp) {
+    let snap = build_settings_snapshot(&app.engine.borrow());
+    app.settings.sync_snapshot(snap);
+}
+
+fn has_reg_sz_value(root: HKEY, subkey: PCWSTR, name: PCWSTR) -> bool {
+    let mut hkey = HKEY::default();
+    let opened = unsafe { RegOpenKeyExW(root, subkey, Some(0), KEY_READ, &mut hkey) };
+    if opened.is_err() {
+        return false;
+    }
+    let mut size: u32 = 0;
+    let exists = unsafe {
+        RegGetValueW(
+            hkey,
+            None,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    exists
+}
+
+fn is_startup_approved_disabled(root: HKEY) -> bool {
+    let mut hkey = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            root,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 16];
+    let mut size = buf.len() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            hkey,
+            None,
+            w!("SwiftBopo"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    ok && size >= 1 && (buf[0] & 0x01) != 0
+}
+
+fn is_autostart_enabled() -> bool {
+    let run_key = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let has_hkcu = has_reg_sz_value(HKEY_CURRENT_USER, run_key, w!("SwiftBopo"));
+    let has_hklm = has_reg_sz_value(HKEY_LOCAL_MACHINE, run_key, w!("SwiftBopo"));
+    if has_hkcu && !is_startup_approved_disabled(HKEY_CURRENT_USER) {
+        return true;
+    }
+    if has_hklm
+        && !is_startup_approved_disabled(HKEY_LOCAL_MACHINE)
+        && !is_startup_approved_disabled(HKEY_CURRENT_USER)
+    {
+        return true;
+    }
+    false
+}
+
+fn set_startup_approved(root: HKEY, enabled: bool) {
+    let mut hkey = HKEY::default();
+    let res = unsafe {
+        RegCreateKeyExW(
+            root,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"),
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if res.is_ok() {
+        let mut data = [0u8; 12];
+        data[0] = if enabled { 0x02 } else { 0x03 };
+        unsafe {
+            let _ = RegSetValueExW(hkey, w!("SwiftBopo"), Some(0), REG_BINARY, Some(&data));
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+fn set_autostart_enabled(enable: bool) {
+    let run_key = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    if enable {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut hkey = HKEY::default();
+            if unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    run_key,
+                    Some(0),
+                    None,
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_WRITE,
+                    None,
+                    &mut hkey,
+                    None,
+                )
+            }
+            .is_ok()
+            {
+                let val = format!("\"{}\"", exe.display());
+                let wide: Vec<u16> = val.encode_utf16().chain(Some(0)).collect();
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2)
+                };
+                unsafe {
+                    let _ = RegSetValueExW(hkey, w!("SwiftBopo"), Some(0), REG_SZ, Some(bytes));
+                    let _ = RegCloseKey(hkey);
+                }
+            }
+        }
+        set_startup_approved(HKEY_CURRENT_USER, true);
+    } else {
+        let mut hkey = HKEY::default();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, run_key, Some(0), KEY_WRITE, &mut hkey) }
+            .is_ok()
+        {
+            unsafe {
+                let _ = RegDeleteValueW(hkey, w!("SwiftBopo"));
+                let _ = RegCloseKey(hkey);
+            }
+        }
+        if has_reg_sz_value(HKEY_LOCAL_MACHINE, run_key, w!("SwiftBopo")) {
+            let mut lm_key = HKEY::default();
+            if unsafe {
+                RegOpenKeyExW(HKEY_LOCAL_MACHINE, run_key, Some(0), KEY_WRITE, &mut lm_key)
+            }
+            .is_ok()
+            {
+                unsafe {
+                    let _ = RegDeleteValueW(lm_key, w!("SwiftBopo"));
+                    let _ = RegCloseKey(lm_key);
+                }
+            } else {
+                // Non-elevated user: disable via Windows Task Manager StartupApproved marker
+                set_startup_approved(HKEY_CURRENT_USER, false);
+            }
+        }
+    }
 }
 
 fn default_app_data_dir() -> PathBuf {
@@ -162,6 +567,16 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    // If launched with `--settings`, first try waking an already-running server's Settings window
+    if cli.settings {
+        for pipe in [PIPE_NAME, LEGACY_PIPE_NAME] {
+            if IpcClient::new(pipe).send(&IpcRequest::OpenSettings).is_ok() {
+                info!("Signaled running zhuyin-server to open settings window.");
+                return Ok(());
+            }
+        }
+    }
+
     // Hot-reload handoff: politely ask any existing instance (new or legacy pipe) to save & exit
     let mut signaled_prev = false;
     for pipe in [PIPE_NAME, LEGACY_PIPE_NAME] {
@@ -180,6 +595,7 @@ fn main() -> Result<()> {
     let app_dir = default_app_data_dir();
     migrate_legacy_app_data(&app_dir);
     let config_path = app_dir.join("config.json");
+    let custom_dict_path = app_dir.join("custom_words.json");
     let user_dict_path = cli
         .user_dict
         .unwrap_or_else(|| app_dir.join("user_dict.json"));
@@ -203,40 +619,12 @@ fn main() -> Result<()> {
 
     let config = load_config(&config_path);
     let user_dict = UserDict::load_or_create(&user_dict_path);
-    let engine = ImeEngine::new(dict, user_dict, config);
+    let custom_dict = CustomDict::load_or_create(&custom_dict_path);
+    let engine = ImeEngine::new_with_custom(Arc::clone(&dict), user_dict, custom_dict, config.clone());
     let ui = CandidateWindow::create()?;
+    ui.apply_appearance(&config.appearance);
     let job_queue: Arc<Mutex<Vec<PendingIpcJob>>> = Arc::new(Mutex::new(Vec::new()));
-
-    let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-    let app = Box::new(ServerApp {
-        engine: RefCell::new(engine),
-        ui,
-        config_path,
-        job_queue: job_queue.clone(),
-        wm_taskbar_created,
-        active_client_id: Cell::new(0),
-    });
-    let app_ptr = Box::into_raw(app);
-
-    // Wire mouse clicks on the floating UI directly into the engine on the GUI thread
-    unsafe {
-        let app_ref = &*app_ptr;
-        let ptr_addr = app_ptr as usize;
-        app_ref.ui.set_action_callback(move |action| {
-            let app = &*(ptr_addr as *const ServerApp);
-            let resp = match action {
-                UiAction::SelectCandidate(idx) => app.engine.borrow_mut().select_candidate(idx),
-                UiAction::ToggleGrid => app.engine.borrow_mut().handle_key(KeyEvent {
-                    code: KeyCode::Tab,
-                    shift: false,
-                    ctrl: false,
-                    alt: false,
-                }),
-                UiAction::SetToneFilter(t) => app.engine.borrow_mut().set_tone_filter(t),
-            };
-            app.ui.update_state(&resp.ui);
-        });
-    }
+    let settings_action_queue: Arc<Mutex<Vec<SettingsAction>>> = Arc::new(Mutex::new(Vec::new()));
 
     let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None)? }.into();
     let wc = WNDCLASSW {
@@ -265,6 +653,48 @@ fn main() -> Result<()> {
             None,
         )
     }?;
+
+    let hwnd_raw = tray_hwnd.0 as usize;
+    let settings = SettingsThreadHandle::spawn(
+        build_settings_snapshot(&engine),
+        Arc::clone(&dict),
+        hwnd_raw,
+        settings_action_queue.clone(),
+    )?;
+
+    let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let app = Box::new(ServerApp {
+        engine: RefCell::new(engine),
+        ui,
+        settings,
+        config_path,
+        job_queue: job_queue.clone(),
+        settings_action_queue,
+        wm_taskbar_created,
+        active_client_id: Cell::new(0),
+    });
+    let app_ptr = Box::into_raw(app);
+
+    // Wire mouse clicks on the floating UI directly on the main server thread
+    unsafe {
+        let app_ref = &*app_ptr;
+        let ptr_addr = app_ptr as usize;
+        app_ref.ui.set_action_callback(move |action| {
+            let app = &*(ptr_addr as *const ServerApp);
+            let resp = match action {
+                UiAction::SelectCandidate(idx) => app.engine.borrow_mut().select_candidate(idx),
+                UiAction::ToggleGrid => app.engine.borrow_mut().handle_key(KeyEvent {
+                    code: KeyCode::Tab,
+                    shift: false,
+                    ctrl: false,
+                    alt: false,
+                }),
+                UiAction::SetToneFilter(t) => app.engine.borrow_mut().set_tone_filter(t),
+            };
+            app.ui.update_state(&resp.ui);
+        });
+    }
+
     unsafe {
         SetWindowLongPtrW(tray_hwnd, GWLP_USERDATA, app_ptr as isize);
     }
@@ -274,7 +704,6 @@ fn main() -> Result<()> {
     // Spawn Named Pipe IPC listener threads for both the primary SwiftBopo pipe and the legacy
     // GboardZhuyinPcIpc alias so already-running apps with the pre-rename DLL mapped in memory
     // continue working seamlessly without restarting every app or rebooting Windows.
-    let hwnd_raw = tray_hwnd.0 as usize;
     for pipe_name in [PIPE_NAME, LEGACY_PIPE_NAME] {
         let ipc_queue = job_queue.clone();
         thread::spawn(move || {
@@ -292,12 +721,19 @@ fn main() -> Result<()> {
                         LPARAM(0),
                     );
                 }
-                rx.recv().unwrap_or((IpcResponse::Ack, false))
+                rx.recv_timeout(Duration::from_millis(600))
+                    .unwrap_or((IpcResponse::Ack, false))
             });
             if let Err(e) = res {
                 warn!("IPC server loop ({pipe_name}) exited with error: {e}");
             }
         });
+    }
+
+    if cli.settings {
+        unsafe {
+            (&*app_ptr).settings.show();
+        }
     }
 
     // Main Win32 UI & Tray message loop
@@ -312,13 +748,116 @@ fn main() -> Result<()> {
     unregister_tray_icon(tray_hwnd);
     unsafe {
         let app_ref = &*app_ptr;
+        app_ref.settings.shutdown();
         let _ = app_ref.engine.borrow_mut().save_user_dict();
+        let _ = app_ref.engine.borrow_mut().save_custom_dict();
         save_config(&app_ref.config_path, app_ref.engine.borrow().config());
         let _ = DestroyWindow(tray_hwnd);
         drop(Box::from_raw(app_ptr));
     }
     info!("zhuyin-server shut down cleanly.");
     Ok(())
+}
+
+fn dispatch_settings_actions(app: &ServerApp) {
+    let actions = {
+        let mut guard = match app.settings_action_queue.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        std::mem::take(&mut *guard)
+    };
+
+    for action in actions {
+        match action {
+            SettingsAction::UpdateConfig(cfg) => {
+                save_config(&app.config_path, &cfg);
+                app.ui.apply_appearance(&cfg.appearance);
+                *app.engine.borrow_mut().config_mut() = cfg;
+            }
+            SettingsAction::SaveUserDict => {
+                let _ = app.engine.borrow_mut().save_user_dict();
+            }
+            SettingsAction::ClearUserDict => {
+                let _ = app.engine.borrow_mut().clear_user_dict();
+                sync_settings_window(app);
+            }
+            SettingsAction::SetAutostart(enable) => {
+                set_autostart_enabled(enable);
+                sync_settings_window(app);
+            }
+            SettingsAction::UpsertCustomWord {
+                word,
+                syllables,
+                priority,
+            } => {
+                let mut eng = app.engine.borrow_mut();
+                eng.custom_dict_mut().upsert(word, &syllables, priority);
+                let _ = eng.save_custom_dict();
+                drop(eng);
+                sync_settings_window(app);
+            }
+            SettingsAction::UpdateCustomWord {
+                index,
+                word,
+                syllables,
+                priority,
+            } => {
+                let mut eng = app.engine.borrow_mut();
+                eng.custom_dict_mut()
+                    .update_at(index, word, &syllables, priority);
+                let _ = eng.save_custom_dict();
+                drop(eng);
+                sync_settings_window(app);
+            }
+            SettingsAction::SetCustomWordPriority { index, priority } => {
+                let mut eng = app.engine.borrow_mut();
+                eng.custom_dict_mut().set_priority(index, priority);
+                let _ = eng.save_custom_dict();
+                drop(eng);
+                sync_settings_window(app);
+            }
+            SettingsAction::RemoveCustomWord { index } => {
+                let mut eng = app.engine.borrow_mut();
+                eng.custom_dict_mut().remove(index);
+                let _ = eng.save_custom_dict();
+                drop(eng);
+                sync_settings_window(app);
+            }
+            SettingsAction::ImportCustomWords { path } => {
+                let res = {
+                    let mut eng = app.engine.borrow_mut();
+                    let dict = Arc::clone(eng.dict());
+                    let r = eng.custom_dict_mut().import_file(&path, &dict);
+                    if r.is_ok() {
+                        let _ = eng.save_custom_dict();
+                    }
+                    r
+                };
+                match res {
+                    Ok(n) => app
+                        .settings
+                        .set_custom_status(format!("✓ 已成功匯入 {} 筆自訂優先字詞", n)),
+                    Err(e) => app.settings.set_custom_status(format!("⚠ 匯入失敗：{}", e)),
+                }
+                sync_settings_window(app);
+            }
+            SettingsAction::ExportCustomWords { path } => {
+                let res = app.engine.borrow().custom_dict().export_file(&path);
+                match res {
+                    Ok(()) => {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        app.settings
+                            .set_custom_status(format!("✓ 已匯出自訂優先詞庫至 {}", name));
+                    }
+                    Err(e) => app.settings.set_custom_status(format!("⚠ 匯出失敗：{}", e)),
+                }
+            }
+        }
+    }
 }
 
 fn dispatch_ipc_jobs(hwnd: HWND, app: &ServerApp) {
@@ -346,8 +885,11 @@ fn dispatch_ipc_jobs(hwnd: HWND, app: &ServerApp) {
                 if client_id != 0 {
                     app.active_client_id.set(client_id);
                 }
-                let r = app.engine.borrow_mut().handle_key(event);
+                let mut r = app.engine.borrow_mut().handle_key(event);
                 app.ui.update_state(&r.ui);
+                // TSF DLL renders candidates inside this server's CandidateWindow and never reads
+                // `r.ui.candidates`, so omit the full list from the Named Pipe response to keep IPC tiny.
+                r.ui.candidates.clear();
                 (IpcResponse::Engine(r), false)
             }
             IpcRequest::SetMode { mode } => {
@@ -390,8 +932,9 @@ fn dispatch_ipc_jobs(hwnd: HWND, app: &ServerApp) {
             IpcRequest::Reset { client_id } => {
                 let active = app.active_client_id.get();
                 if client_id == 0 || active == 0 || active == client_id {
-                    let r = app.engine.borrow_mut().reset();
+                    let mut r = app.engine.borrow_mut().reset();
                     app.ui.update_state(&r.ui);
+                    r.ui.candidates.clear();
                     (IpcResponse::Engine(r), false)
                 } else {
                     (IpcResponse::Ack, false)
@@ -403,7 +946,14 @@ fn dispatch_ipc_jobs(hwnd: HWND, app: &ServerApp) {
             ),
             IpcRequest::UpdateConfig { config } => {
                 save_config(&app.config_path, &config);
+                app.ui.apply_appearance(&config.appearance);
                 *app.engine.borrow_mut().config_mut() = config;
+                sync_settings_window(app);
+                (IpcResponse::Ack, false)
+            }
+            IpcRequest::OpenSettings => {
+                sync_settings_window(app);
+                app.settings.show();
                 (IpcResponse::Ack, false)
             }
             IpcRequest::Shutdown => (IpcResponse::Ack, true),
@@ -420,6 +970,31 @@ fn dispatch_ipc_jobs(hwnd: HWND, app: &ServerApp) {
     }
 }
 
+fn load_tray_icon() -> HICON {
+    unsafe {
+        if let Ok(module) = GetModuleHandleW(None) {
+            let hinst: HINSTANCE = module.into();
+            let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            if let Ok(handle) = LoadImageW(
+                Some(hinst),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                cx,
+                cy,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            ) && !handle.is_invalid()
+            {
+                return HICON(handle.0);
+            }
+            if let Ok(icon) = LoadIconW(Some(hinst), PCWSTR(1 as *const u16)) {
+                return icon;
+            }
+        }
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+    }
+}
+
 fn register_tray_icon(hwnd: HWND) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -427,7 +1002,7 @@ fn register_tray_icon(hwnd: HWND) {
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY_CALLBACK,
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+        hIcon: load_tray_icon(),
         ..Default::default()
     };
     let tip: Vec<u16> = "SwiftBopo輸入法 (背景核心)".encode_utf16().collect();
@@ -484,6 +1059,14 @@ fn show_tray_menu(hwnd: HWND, app: &ServerApp) {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_OPEN_SETTINGS,
+            w!("開啟設定視窗..."),
+        );
+        let _ = SetMenuDefaultItem(menu, CMD_OPEN_SETTINGS as u32, 0);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let mode_label = if mode == InputMode::Zhuyin {
             w!("目前模式：【注音】— 點擊切換為英文 (Shift)")
         } else {
@@ -565,9 +1148,23 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SETTINGS_ACTION => {
+            if !ptr.is_null() {
+                dispatch_settings_actions(unsafe { &*ptr });
+            }
+            LRESULT(0)
+        }
         WM_TRAY_CALLBACK => {
-            if lparam.0 as u32 == WM_RBUTTONUP && !ptr.is_null() {
-                show_tray_menu(hwnd, unsafe { &*ptr });
+            if !ptr.is_null() {
+                let app = unsafe { &*ptr };
+                match lparam.0 as u32 {
+                    WM_RBUTTONUP => show_tray_menu(hwnd, app),
+                    WM_LBUTTONDBLCLK => {
+                        sync_settings_window(app);
+                        app.settings.show();
+                    }
+                    _ => {}
+                }
             }
             LRESULT(0)
         }
@@ -576,6 +1173,10 @@ unsafe extern "system" fn tray_wnd_proc(
                 let app = unsafe { &*ptr };
                 let cmd = wparam.0 & 0xFFFF;
                 match cmd {
+                    CMD_OPEN_SETTINGS => {
+                        sync_settings_window(app);
+                        app.settings.show();
+                    }
                     CMD_TOGGLE_INPUT_MODE => {
                         let r = app.engine.borrow_mut().handle_key(KeyEvent {
                             code: KeyCode::ShiftTap,
@@ -586,27 +1187,36 @@ unsafe extern "system" fn tray_wnd_proc(
                         app.ui.update_state(&r.ui);
                     }
                     CMD_TOGGLE_SPACE_MODE => {
-                        let mut eng = app.engine.borrow_mut();
-                        let cur = eng.config().space_as_first_tone;
-                        eng.config_mut().space_as_first_tone = !cur;
-                        save_config(&app.config_path, eng.config());
+                        {
+                            let mut eng = app.engine.borrow_mut();
+                            let cur = eng.config().space_as_first_tone;
+                            eng.config_mut().space_as_first_tone = !cur;
+                            save_config(&app.config_path, eng.config());
+                        }
+                        sync_settings_window(app);
                     }
                     CMD_TOGGLE_FUZZY => {
-                        let mut eng = app.engine.borrow_mut();
-                        let enable = !eng.config().fuzzy.adjacent_key_typo;
-                        eng.config_mut().fuzzy.an_ang = enable;
-                        eng.config_mut().fuzzy.en_eng = enable;
-                        eng.config_mut().fuzzy.zh_z = enable;
-                        eng.config_mut().fuzzy.ch_c = enable;
-                        eng.config_mut().fuzzy.sh_s = enable;
-                        eng.config_mut().fuzzy.adjacent_key_typo = enable;
-                        save_config(&app.config_path, eng.config());
+                        {
+                            let mut eng = app.engine.borrow_mut();
+                            let enable = !eng.config().fuzzy.adjacent_key_typo;
+                            eng.config_mut().fuzzy.an_ang = enable;
+                            eng.config_mut().fuzzy.en_eng = enable;
+                            eng.config_mut().fuzzy.zh_z = enable;
+                            eng.config_mut().fuzzy.ch_c = enable;
+                            eng.config_mut().fuzzy.sh_s = enable;
+                            eng.config_mut().fuzzy.adjacent_key_typo = enable;
+                            save_config(&app.config_path, eng.config());
+                        }
+                        sync_settings_window(app);
                     }
                     CMD_TOGGLE_AUTOPAIR => {
-                        let mut eng = app.engine.borrow_mut();
-                        let cur = eng.config().auto_pair_brackets;
-                        eng.config_mut().auto_pair_brackets = !cur;
-                        save_config(&app.config_path, eng.config());
+                        {
+                            let mut eng = app.engine.borrow_mut();
+                            let cur = eng.config().auto_pair_brackets;
+                            eng.config_mut().auto_pair_brackets = !cur;
+                            save_config(&app.config_path, eng.config());
+                        }
+                        sync_settings_window(app);
                     }
                     CMD_SAVE_USER_DICT => {
                         let _ = app.engine.borrow_mut().save_user_dict();

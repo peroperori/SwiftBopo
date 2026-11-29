@@ -16,7 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE,
-    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HMENU, IDC_ARROW, LoadCursorW, MSG,
+    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HMENU, IDC_ARROW, LoadCursorW, LoadIconW, MSG,
     PostQuitMessage, RegisterClassW, SW_SHOW, SendMessageW, SetWindowLongPtrW, ShowWindow,
     TranslateMessage, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
     WM_SIZE, WNDCLASSW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
@@ -351,8 +351,21 @@ fn run_gui(dict: Arc<BinaryDict>, dict_path: &Path) -> Result<()> {
         .unwrap_or_else(|| Path::new("."))
         .join("sandbox_user_dict.json");
     let user_dict = UserDict::load_or_create(&user_dict_path);
-    let engine = ImeEngine::new(dict, user_dict, EngineConfig::default());
+    let app_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|b| b.join("SwiftBopo"));
+    let cfg: EngineConfig = app_dir
+        .as_ref()
+        .and_then(|d| std::fs::read_to_string(d.join("config.json")).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let custom_dict = app_dir
+        .as_ref()
+        .map(|d| zhuyin_core::CustomDict::load_or_create(d.join("custom_words.json")))
+        .unwrap_or_else(zhuyin_core::CustomDict::in_memory);
+    let engine = ImeEngine::new_with_custom(dict, user_dict, custom_dict, cfg.clone());
     let ui = CandidateWindow::create()?;
+    ui.apply_appearance(&cfg.appearance);
 
     let shared = Rc::new(GuiState {
         engine: RefCell::new(engine),
@@ -384,6 +397,7 @@ fn run_gui(dict: Arc<BinaryDict>, dict_path: &Path) -> Result<()> {
         lpfnWndProc: Some(sandbox_wnd_proc),
         hInstance: hinstance,
         lpszClassName: SANDBOX_CLASS,
+        hIcon: unsafe { LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)).unwrap_or_default() },
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
         ..Default::default()
     };

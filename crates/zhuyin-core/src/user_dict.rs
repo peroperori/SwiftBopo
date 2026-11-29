@@ -183,6 +183,14 @@ impl UserDict {
     pub fn word_count(&self) -> usize {
         self.data.words.len()
     }
+
+    /// Clear all learned dynamic frequencies and bigrams, and immediately persist if backed by a file.
+    pub fn clear(&mut self) -> std::io::Result<()> {
+        self.data.words.clear();
+        self.data.bigrams.clear();
+        self.dirty = true;
+        self.save()
+    }
 }
 
 fn word_key(word: &str, syllables: &[Syllable]) -> String {

@@ -28,7 +28,8 @@ use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CW_USEDEFAULT,
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-    GetWindowLongPtrW, HMENU, IDC_ARROW, IDYES, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION,
+    GetWindowLongPtrW, HMENU, IDC_ARROW, IDYES, LoadCursorW, LoadIconW, MB_ICONERROR,
+    MB_ICONINFORMATION,
     MB_ICONQUESTION, MB_OK, MB_YESNO, MSG, MessageBoxW, PostQuitMessage, RegisterClassW, SW_SHOW,
     SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD,
@@ -38,7 +39,7 @@ use windows::core::{Interface, PCWSTR, w};
 use zip::ZipArchive;
 
 const APP_NAME: &str = "SwiftBopo輸入法";
-const APP_VERSION: &str = "0.1.0";
+const APP_VERSION: &str = "1.1.0";
 const APP_PUBLISHER: &str = "SwiftBopo Project";
 const REG_KEY_NAME: &str = "SwiftBopo";
 const DEFAULT_INSTALL_DIR: &str = r"C:\Program Files\SwiftBopo";
@@ -504,6 +505,13 @@ fn create_start_menu_shortcuts(install_dir: &Path, uninstall_exe: &Path) -> Resu
         install_dir,
         "啟動 SwiftBopo輸入法背景解碼與選字視窗服務",
     );
+    let r_settings = create_lnk(
+        &start_dir.join("SwiftBopo輸入法設定.lnk"),
+        &install_dir.join("zhuyin-server.exe"),
+        "--settings",
+        install_dir,
+        "開啟 SwiftBopo輸入法設定視窗（一般設定、自訂優先字詞、外觀配色）",
+    );
     let r2 = create_lnk(
         &start_dir.join("SwiftBopo輸入法獨立測試台 (Sandbox).lnk"),
         &install_dir.join("zhuyin-sandbox.exe"),
@@ -521,7 +529,7 @@ fn create_start_menu_shortcuts(install_dir: &Path, uninstall_exe: &Path) -> Resu
     unsafe {
         CoUninitialize();
     }
-    r1.and(r2).and(r3)
+    r1.and(r_settings).and(r2).and(r3)
 }
 
 fn create_lnk(
@@ -607,6 +615,7 @@ fn run_installer_gui() -> Result<()> {
         lpfnWndProc: Some(gui_wnd_proc),
         hInstance: hinstance,
         lpszClassName: INSTALLER_CLASS,
+        hIcon: unsafe { LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)).unwrap_or_default() },
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
         hbrBackground: HBRUSH(unsafe { GetStockObject(WHITE_BRUSH) }.0),
         ..Default::default()
@@ -619,7 +628,7 @@ fn run_installer_gui() -> Result<()> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             INSTALLER_CLASS,
-            w!("SwiftBopo輸入法 v0.1.0 安裝精靈"),
+            w!("SwiftBopo輸入法 v1.1.0 安裝精靈"),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

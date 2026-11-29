@@ -1,6 +1,8 @@
+use crate::appearance::AppearanceConfig;
 use crate::binary_dict::BinaryDict;
 use crate::bopomofo::{Syllable, Tone};
-use crate::decoder::{Candidate, CandidateKind, decode};
+use crate::custom_dict::CustomDict;
+use crate::decoder::{Candidate, CandidateKind, decode_with_custom};
 use crate::fuzzy::FuzzyConfig;
 use crate::keymap::{
     LEADER_PUNCTUATION_ITEMS, daqian_keys_to_preview, is_daqian_phonetic_key, is_daqian_tone_key,
@@ -10,13 +12,15 @@ use crate::user_dict::UserDict;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum InputMode {
+    #[default]
     Zhuyin,
     English,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EngineConfig {
     /// When false (Gboard mobile default): Space confirms Candidate #1 and 1st tone needs no Space.
     /// When true (traditional Daqian): Space marks explicit 1st tone while composing.
@@ -32,6 +36,10 @@ pub struct EngineConfig {
     /// Grid view columns / rows when expanded with Tab / Down.
     pub grid_cols: usize,
     pub grid_rows: usize,
+    /// Initial input mode on startup (Zhuyin or English).
+    pub default_mode: InputMode,
+    /// Appearance & custom color theme settings for the candidate and settings windows.
+    pub appearance: AppearanceConfig,
 }
 
 impl Default for EngineConfig {
@@ -44,6 +52,8 @@ impl Default for EngineConfig {
             page_size: 9,
             grid_cols: 5,
             grid_rows: 4,
+            default_mode: InputMode::Zhuyin,
+            appearance: AppearanceConfig::default(),
         }
     }
 }
@@ -130,6 +140,7 @@ pub struct EngineResponse {
 pub struct ImeEngine {
     dict: Arc<BinaryDict>,
     user_dict: UserDict,
+    custom_dict: CustomDict,
     config: EngineConfig,
     mode: InputMode,
     locked_segments: Vec<LockedSegment>,
@@ -149,11 +160,22 @@ pub struct ImeEngine {
 
 impl ImeEngine {
     pub fn new(dict: Arc<BinaryDict>, user_dict: UserDict, config: EngineConfig) -> Self {
+        Self::new_with_custom(dict, user_dict, CustomDict::in_memory(), config)
+    }
+
+    pub fn new_with_custom(
+        dict: Arc<BinaryDict>,
+        user_dict: UserDict,
+        custom_dict: CustomDict,
+        config: EngineConfig,
+    ) -> Self {
+        let mode = config.default_mode;
         Self {
             dict,
             user_dict,
+            custom_dict,
             config,
-            mode: InputMode::Zhuyin,
+            mode,
             locked_segments: Vec::new(),
             pending_keys: String::new(),
             pending_cursor: 0,
@@ -167,6 +189,10 @@ impl ImeEngine {
             last_committed_word: None,
             last_committed_char: None,
         }
+    }
+
+    pub fn dict(&self) -> &Arc<BinaryDict> {
+        &self.dict
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -191,6 +217,22 @@ impl ImeEngine {
 
     pub fn save_user_dict(&mut self) -> std::io::Result<()> {
         self.user_dict.save()
+    }
+
+    pub fn clear_user_dict(&mut self) -> std::io::Result<()> {
+        self.user_dict.clear()
+    }
+
+    pub fn custom_dict(&self) -> &CustomDict {
+        &self.custom_dict
+    }
+
+    pub fn custom_dict_mut(&mut self) -> &mut CustomDict {
+        &mut self.custom_dict
+    }
+
+    pub fn save_custom_dict(&mut self) -> std::io::Result<()> {
+        self.custom_dict.save()
     }
 
     pub fn is_composing(&self) -> bool {
@@ -853,14 +895,15 @@ impl ImeEngine {
             .map(|s| s.text.as_str())
             .or(self.last_committed_word.as_deref());
 
-        let result = decode(
+        let result = decode_with_custom(
             &self.pending_keys,
             &self.dict,
             &self.user_dict,
+            &self.custom_dict,
             prev_ctx,
             &self.config.fuzzy,
             self.tone_filter,
-            80,
+            1024,
         );
         self.candidates = result.candidates;
         self.selected_index = 0;

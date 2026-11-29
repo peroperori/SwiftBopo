@@ -305,6 +305,80 @@ impl BinaryDict {
         matches
     }
 
+    /// Reverse-lookup the most common Zhuyin reading for a Chinese word or phrase.
+    /// First checks exact multi-character entries; if absent, falls back to concatenating
+    /// the highest-frequency single-character readings for every character in `word`.
+    pub fn lookup_word_reading(&self, word: &str) -> Option<Vec<Syllable>> {
+        let word = word.trim();
+        if word.is_empty() {
+            return None;
+        }
+        let buf = self.storage.as_slice();
+        let target_bytes = word.as_bytes();
+        let chars: Vec<char> = word.chars().collect();
+        let mut exact_best: Option<(f32, u32)> = None;
+        let mut char_best: Vec<Option<(f32, u16)>> = vec![None; chars.len()];
+        let mut char_utf8: Vec<[u8; 4]> = Vec::with_capacity(chars.len());
+        let mut char_lens: Vec<usize> = Vec::with_capacity(chars.len());
+        for &ch in &chars {
+            let mut b = [0u8; 4];
+            let len = ch.encode_utf8(&mut b).len();
+            char_utf8.push(b);
+            char_lens.push(len);
+        }
+
+        for idx in 0..self.header.entry_count {
+            let off = self.header.entries_offset + idx as usize * ENTRY_SIZE;
+            let word_off = read_u32(buf, off) as usize;
+            let word_len = read_u16(buf, off + 4) as usize;
+            let str_start = self.header.str_pool_offset + word_off;
+            let Some(entry_bytes) = buf.get(str_start..str_start + word_len) else {
+                continue;
+            };
+
+            if entry_bytes == target_bytes {
+                let log_prob = f32::from_le_bytes(buf[off + 12..off + 16].try_into().ok()?);
+                if exact_best.is_none_or(|(best_lp, _)| log_prob > best_lp) {
+                    exact_best = Some((log_prob, idx));
+                }
+            } else if chars.len() > 1 {
+                let syl_len = read_u16(buf, off + 6) as usize;
+                if syl_len == 1 {
+                    for i in 0..chars.len() {
+                        if word_len == char_lens[i] && entry_bytes == &char_utf8[i][..char_lens[i]] {
+                            let log_prob =
+                                f32::from_le_bytes(buf[off + 12..off + 16].try_into().ok()?);
+                            if char_best[i].is_none_or(|(best_lp, _)| log_prob > best_lp) {
+                                let syl_off = read_u32(buf, off + 8) as usize;
+                                let syl_byte_start = self.header.syl_pool_offset + syl_off * 2;
+                                if let Some(raw_bytes) = buf.get(syl_byte_start..syl_byte_start + 2) {
+                                    let raw = u16::from_le_bytes([raw_bytes[0], raw_bytes[1]]);
+                                    char_best[i] = Some((log_prob, raw));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((_, best_idx)) = exact_best {
+            return self.get_entry(best_idx).map(|e| e.syllables);
+        }
+
+        if chars.len() > 1 && char_best.iter().all(|c| c.is_some()) {
+            let syls: Vec<Syllable> = char_best
+                .into_iter()
+                .filter_map(|opt| opt.map(|(_, raw)| Syllable::from_raw(raw)))
+                .collect();
+            if syls.len() == chars.len() {
+                return Some(syls);
+            }
+        }
+
+        None
+    }
+
     /// Look up bigram transition log-probability P(cur | prev).
     pub fn lookup_bigram(&self, prev_word: &str, cur_word: &str) -> Option<f32> {
         let count = self.header.bigram_count as usize;

@@ -1,8 +1,12 @@
+pub mod settings;
+
+pub use settings::{SettingsAction, SettingsSnapshot, SettingsWindow};
+
 use anyhow::{Context, Result};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
@@ -29,15 +33,15 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetSystemMetrics,
-    GetWindowLongPtrW, HMENU, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE,
-    RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, HMENU, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW,
+    MA_NOACTIVATE, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
-use zhuyin_core::{CandidateKind, InputMode, Tone, UiState};
+use zhuyin_core::{AppearanceConfig, CandidateKind, CustomColorScheme, InputMode, RgbColor, Tone, UiState};
 
 const WINDOW_CLASS: PCWSTR = w!("SwiftBopoCandidateWindow");
 const TIMER_HIDE_TOAST: usize = 77;
@@ -66,68 +70,73 @@ struct HitBox {
     action: UiAction,
 }
 
-struct ThemePalette {
-    bg: D2D1_COLOR_F,
-    border: D2D1_COLOR_F,
-    divider: D2D1_COLOR_F,
-    accent: D2D1_COLOR_F,
-    accent_soft: D2D1_COLOR_F,
-    text_primary: D2D1_COLOR_F,
-    text_secondary: D2D1_COLOR_F,
-    text_on_accent: D2D1_COLOR_F,
-    eng_badge: D2D1_COLOR_F,
-    pill_bg: D2D1_COLOR_F,
+pub(crate) struct ThemePalette {
+    pub(crate) bg: D2D1_COLOR_F,
+    pub(crate) border: D2D1_COLOR_F,
+    pub(crate) divider: D2D1_COLOR_F,
+    pub(crate) accent: D2D1_COLOR_F,
+    pub(crate) accent_soft: D2D1_COLOR_F,
+    pub(crate) text_primary: D2D1_COLOR_F,
+    pub(crate) text_secondary: D2D1_COLOR_F,
+    pub(crate) text_on_accent: D2D1_COLOR_F,
+    pub(crate) eng_badge: D2D1_COLOR_F,
+    pub(crate) pill_bg: D2D1_COLOR_F,
+    pub(crate) raw_bg: RgbColor,
+    pub(crate) raw_pill_bg: RgbColor,
+    pub(crate) raw_text_primary: RgbColor,
 }
 
 impl ThemePalette {
-    fn dark() -> Self {
+    pub(crate) fn from_colors(colors: &CustomColorScheme, bg_alpha: f32) -> Self {
+        let dark = colors.bg.is_dark();
+        let divider_rgb = colors.bg.blend(colors.border, 0.55);
+        let accent_soft_rgb = colors.bg.blend(colors.accent, if dark { 0.24 } else { 0.14 });
+        let pill_rgb = colors.bg.blend(colors.border, if dark { 0.42 } else { 0.34 });
+        let eng_rgb = colors
+            .accent
+            .blend(colors.text_primary, if dark { 0.32 } else { 0.08 });
+
         Self {
-            bg: rgba(0x1E, 0x1F, 0x24, 0.98),
-            border: rgba(0x3C, 0x40, 0x49, 1.0),
-            divider: rgba(0x2E, 0x31, 0x3A, 1.0),
-            accent: rgba(0x4C, 0x8D, 0xF6, 1.0),
-            accent_soft: rgba(0x28, 0x3A, 0x56, 1.0),
-            text_primary: rgba(0xF1, 0xF3, 0xF4, 1.0),
-            text_secondary: rgba(0x9A, 0xA0, 0xA6, 1.0),
-            text_on_accent: rgba(0xFF, 0xFF, 0xFF, 1.0),
-            eng_badge: rgba(0x8A, 0xB4, 0xF8, 1.0),
-            pill_bg: rgba(0x2B, 0x2D, 0x35, 1.0),
+            bg: rgb_f(colors.bg, bg_alpha),
+            border: rgb_f(colors.border, 1.0),
+            divider: rgb_f(divider_rgb, 1.0),
+            accent: rgb_f(colors.accent, 1.0),
+            accent_soft: rgb_f(accent_soft_rgb, 1.0),
+            text_primary: rgb_f(colors.text_primary, 1.0),
+            text_secondary: rgb_f(colors.text_secondary, 1.0),
+            text_on_accent: rgb_f(colors.text_on_accent, 1.0),
+            eng_badge: rgb_f(eng_rgb, 1.0),
+            pill_bg: rgb_f(pill_rgb, 1.0),
+            raw_bg: colors.bg,
+            raw_pill_bg: pill_rgb,
+            raw_text_primary: colors.text_primary,
         }
     }
 
-    fn light() -> Self {
-        Self {
-            bg: rgba(0xFF, 0xFF, 0xFF, 0.98),
-            border: rgba(0xDA, 0xDC, 0xE0, 1.0),
-            divider: rgba(0xEB, 0xEE, 0xF2, 1.0),
-            accent: rgba(0x1A, 0x73, 0xE8, 1.0),
-            accent_soft: rgba(0xE8, 0xF0, 0xFE, 1.0),
-            text_primary: rgba(0x20, 0x21, 0x24, 1.0),
-            text_secondary: rgba(0x5F, 0x63, 0x68, 1.0),
-            text_on_accent: rgba(0xFF, 0xFF, 0xFF, 1.0),
-            eng_badge: rgba(0x19, 0x67, 0xD2, 1.0),
-            pill_bg: rgba(0xF1, 0xF3, 0xF4, 1.0),
-        }
+    pub(crate) fn from_appearance(cfg: &AppearanceConfig) -> Self {
+        let colors = cfg.resolved_colors(is_system_dark_mode());
+        Self::from_colors(&colors, 0.98)
     }
 }
 
-fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+pub(crate) fn rgb_f(c: RgbColor, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
+        r: c.r as f32 / 255.0,
+        g: c.g as f32 / 255.0,
+        b: c.b as f32 / 255.0,
         a,
     }
 }
 
 struct WindowInner {
     d2d_factory: ID2D1Factory,
-    _dwrite_factory: IDWriteFactory,
+    dwrite_factory: IDWriteFactory,
     render_target: RefCell<Option<ID2D1HwndRenderTarget>>,
-    font_header: IDWriteTextFormat,
-    font_cand: IDWriteTextFormat,
-    font_small: IDWriteTextFormat,
-    font_center: IDWriteTextFormat,
+    font_header: RefCell<IDWriteTextFormat>,
+    font_cand: RefCell<IDWriteTextFormat>,
+    font_small: RefCell<IDWriteTextFormat>,
+    font_center: RefCell<IDWriteTextFormat>,
+    appearance: RefCell<AppearanceConfig>,
     state: RefCell<Option<UiState>>,
     hit_boxes: RefCell<Vec<HitBox>>,
     on_action: RefCell<Option<Box<dyn FnMut(UiAction)>>>,
@@ -175,12 +184,13 @@ impl CandidateWindow {
 
         let inner = Box::new(WindowInner {
             d2d_factory,
-            _dwrite_factory: dwrite_factory,
+            dwrite_factory,
             render_target: RefCell::new(None),
-            font_header,
-            font_cand,
-            font_small,
-            font_center,
+            font_header: RefCell::new(font_header),
+            font_cand: RefCell::new(font_cand),
+            font_small: RefCell::new(font_small),
+            font_center: RefCell::new(font_center),
+            appearance: RefCell::new(AppearanceConfig::default()),
             state: RefCell::new(None),
             hit_boxes: RefCell::new(Vec::new()),
             on_action: RefCell::new(None),
@@ -195,7 +205,7 @@ impl CandidateWindow {
 
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 WINDOW_CLASS,
                 w!("SwiftBopo UI"),
                 WS_POPUP,
@@ -213,9 +223,59 @@ impl CandidateWindow {
 
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, inner_ptr as isize);
+            let _ = SetLayeredWindowAttributes(
+                hwnd,
+                COLORREF(0),
+                AppearanceConfig::default().clamped_opacity_byte(),
+                LWA_ALPHA,
+            );
         }
 
         Ok(Self { hwnd, inner_ptr })
+    }
+
+    pub fn apply_appearance(&self, cfg: &AppearanceConfig) {
+        let inner = unsafe { &*self.inner_ptr };
+        let scale = cfg.clamped_font_scale();
+        *inner.appearance.borrow_mut() = cfg.clone();
+
+        if let Ok(f) = create_text_format(&inner.dwrite_factory, 13.5 * scale, true, false) {
+            *inner.font_header.borrow_mut() = f;
+        }
+        if let Ok(f) = create_text_format(&inner.dwrite_factory, 15.5 * scale, false, false) {
+            *inner.font_cand.borrow_mut() = f;
+        }
+        if let Ok(f) = create_text_format(&inner.dwrite_factory, 11.5 * scale, false, false) {
+            *inner.font_small.borrow_mut() = f;
+        }
+        if let Ok(f) = create_text_format(&inner.dwrite_factory, 12.0 * scale, true, true) {
+            *inner.font_center.borrow_mut() = f;
+        }
+
+        unsafe {
+            let _ = SetLayeredWindowAttributes(
+                self.hwnd,
+                COLORREF(0),
+                cfg.clamped_opacity_byte(),
+                LWA_ALPHA,
+            );
+        }
+
+        let current_state = inner.state.borrow().clone();
+        if let Some(st) = current_state {
+            let (w_dip, h_dip) = if !st.visible && st.mode_toast.is_some() {
+                (152.0, 40.0)
+            } else {
+                compute_window_size(&st, scale)
+            };
+            *inner.width_dip.borrow_mut() = w_dip;
+            *inner.height_dip.borrow_mut() = h_dip;
+            self.reposition(false);
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                let _ = UpdateWindow(self.hwnd);
+            }
+        }
     }
 
     pub fn set_action_callback(&self, cb: impl FnMut(UiAction) + 'static) {
@@ -264,10 +324,11 @@ impl CandidateWindow {
             }
         }
 
+        let font_scale = inner.appearance.borrow().clamped_font_scale();
         let (w_dip, h_dip) = if !state.visible && state.mode_toast.is_some() {
             (152.0, 40.0)
         } else {
-            compute_window_size(state)
+            compute_window_size(state, font_scale)
         };
         *inner.width_dip.borrow_mut() = w_dip;
         *inner.height_dip.borrow_mut() = h_dip;
@@ -408,12 +469,13 @@ impl Drop for CandidateWindow {
     }
 }
 
-fn compute_window_size(state: &UiState) -> (f32, f32) {
+fn compute_window_size(state: &UiState, font_scale: f32) -> (f32, f32) {
+    let s = font_scale.clamp(0.85, 1.35);
     if state.grid_expanded {
         let cols = state.grid_cols.max(3) as f32;
         let rows = state.grid_rows.max(3) as f32;
-        let w = (cols * 88.0 + 28.0).clamp(420.0, 560.0);
-        let h = 38.0 + 34.0 + rows * 38.0 + 18.0; // header + tone pills + grid + padding
+        let w = (cols * 88.0 * s + 28.0).clamp(420.0, 680.0);
+        let h = 38.0 + 34.0 + rows * (38.0 * s) + 18.0; // header + tone pills + grid + padding
         (w, h)
     } else {
         let visible_cnt = state
@@ -429,19 +491,21 @@ fn compute_window_size(state: &UiState) -> (f32, f32) {
             .take(visible_cnt)
         {
             let chars = c.text.chars().count() as f32;
-            let item_w = (chars * 16.5 + 30.0).max(52.0);
+            let item_w = (chars * 16.5 * s + 30.0 * s).max(52.0 * s);
             est_w += item_w + 5.0;
         }
         let header_w = (state.locked_text.chars().count() + state.pending_zhuyin.chars().count())
             as f32
             * 15.0
+            * s
             + 180.0;
-        let w = est_w.max(header_w).clamp(320.0, 1020.0);
-        (w, 86.0)
+        let w = est_w.max(header_w).clamp(320.0, 1140.0);
+        let h = (42.0 + 36.0 * s + 8.0).round();
+        (w, h)
     }
 }
 
-fn create_text_format(
+pub(crate) fn create_text_format(
     factory: &IDWriteFactory,
     size: f32,
     bold: bool,
@@ -474,7 +538,7 @@ fn create_text_format(
     Ok(fmt)
 }
 
-fn is_system_dark_mode() -> bool {
+pub(crate) fn is_system_dark_mode() -> bool {
     let mut hkey = Default::default();
     let opened = unsafe {
         RegOpenKeyExW(
@@ -644,11 +708,9 @@ fn paint_window(hwnd: HWND, inner: &WindowInner) -> Result<()> {
     };
 
     let rt = ensure_render_target(hwnd, inner)?;
-    let palette = if is_system_dark_mode() {
-        ThemePalette::dark()
-    } else {
-        ThemePalette::light()
-    };
+    let appearance = inner.appearance.borrow().clone();
+    let palette = ThemePalette::from_appearance(&appearance);
+    let font_scale = appearance.clamped_font_scale();
 
     let w = *inner.width_dip.borrow();
     let h = *inner.height_dip.borrow();
@@ -658,7 +720,8 @@ fn paint_window(hwnd: HWND, inner: &WindowInner) -> Result<()> {
         rt.BeginDraw();
     }
     // Always pair BeginDraw() with EndDraw(), even if brush creation or drawing returns Err!
-    let draw_res = draw_window_contents(&rt, inner, &state, &palette, w, h, &mut hit_boxes);
+    let draw_res =
+        draw_window_contents(&rt, inner, &state, &palette, font_scale, w, h, &mut hit_boxes);
     let end_res = unsafe { rt.EndDraw(None, None) };
 
     if draw_res.is_err() || end_res.is_err() {
@@ -671,15 +734,22 @@ fn paint_window(hwnd: HWND, inner: &WindowInner) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_window_contents(
     rt: &ID2D1HwndRenderTarget,
     inner: &WindowInner,
     state: &UiState,
     palette: &ThemePalette,
+    font_scale: f32,
     w: f32,
     h: f32,
     hit_boxes: &mut Vec<HitBox>,
 ) -> Result<()> {
+    let font_header = inner.font_header.borrow();
+    let font_cand = inner.font_cand.borrow();
+    let font_small = inner.font_small.borrow();
+    let font_center = inner.font_center.borrow();
+
     unsafe {
         rt.Clear(Some(&palette.bg));
 
@@ -727,7 +797,7 @@ fn draw_window_contents(
                 },
                 &accent_brush,
             );
-            draw_text(rt, badge, &inner.font_center, &b_rect, &on_accent_brush);
+            draw_text(rt, badge, &font_center, &b_rect, &on_accent_brush);
             let label = if state.mode == InputMode::Zhuyin {
                 "注音模式"
             } else {
@@ -740,7 +810,7 @@ fn draw_window_contents(
                 right: w - 8.0,
                 bottom: 36.0,
             };
-            draw_text(rt, label, &inner.font_header, &t_rect, &text_brush);
+            draw_text(rt, label, &font_header, &t_rect, &text_brush);
             return Ok(());
         }
 
@@ -766,7 +836,7 @@ fn draw_window_contents(
             },
             &accent_soft_brush,
         );
-        draw_text(&rt, mode_badge, &inner.font_center, &badge_rect, &accent_brush);
+        draw_text(rt, mode_badge, &font_center, &badge_rect, &accent_brush);
 
         let header_text = if state.punctuation_menu {
             "全形標點符號（按數字或方向鍵選取）".to_string()
@@ -786,7 +856,7 @@ fn draw_window_contents(
             right: (w - 44.0 - hint_w).max(badge_rect.right + 40.0),
             bottom: 32.0,
         };
-        draw_text(&rt, &header_text, &inner.font_header, &header_rect, &text_brush);
+        draw_text(rt, &header_text, &font_header, &header_rect, &text_brush);
 
         if state.selecting && !state.punctuation_menu {
             let hint_rect = D2D_RECT_F {
@@ -803,13 +873,7 @@ fn draw_window_contents(
                 },
                 &accent_soft_brush,
             );
-            draw_text(
-                &rt,
-                "選字 1~9",
-                &inner.font_center,
-                &hint_rect,
-                &accent_brush,
-            );
+            draw_text(rt, "選字 1~9", &font_center, &hint_rect, &accent_brush);
         }
 
         // Expand/collapse Grid View button (`⌄` / `⌃`)
@@ -828,9 +892,9 @@ fn draw_window_contents(
             &pill_brush,
         );
         draw_text(
-            &rt,
+            rt,
             if state.grid_expanded { "▲" } else { "▼" },
-            &inner.font_center,
+            &font_center,
             &toggle_rect,
             &sub_brush,
         );
@@ -879,9 +943,9 @@ fn draw_window_contents(
                     if active { &accent_brush } else { &pill_brush },
                 );
                 draw_text(
-                    &rt,
+                    rt,
                     label,
-                    &inner.font_center,
+                    &font_center,
                     &r,
                     if active { &on_accent_brush } else { &sub_brush },
                 );
@@ -897,7 +961,7 @@ fn draw_window_contents(
             let rows = state.grid_rows.max(3);
             let grid_page_size = cols * rows;
             let cell_w = (w - 24.0) / cols as f32;
-            let cell_h = 34.0_f32;
+            let cell_h = 34.0 * font_scale;
             let start_y = 74.0_f32;
 
             for slot in 0..grid_page_size {
@@ -952,7 +1016,7 @@ fn draw_window_contents(
                 } else {
                     &text_brush
                 };
-                draw_text(&rt, &label, &inner.font_cand, &label_rect, brush);
+                draw_text(rt, &label, &font_cand, &label_rect, brush);
                 hit_boxes.push(HitBox {
                     rect: cell,
                     action: UiAction::SelectCandidate(abs_idx),
@@ -962,7 +1026,7 @@ fn draw_window_contents(
             // Horizontal Candidate Bar (1..=9)
             let mut x = 10.0_f32;
             let bar_top = 42.0_f32;
-            let bar_bottom = 78.0_f32;
+            let bar_bottom = (h - 8.0).max(bar_top + 32.0);
 
             for slot in 0..state.page_size {
                 let abs_idx = state.page_offset + slot;
@@ -970,7 +1034,7 @@ fn draw_window_contents(
                     break;
                 };
                 let char_cnt = cand.text.chars().count() as f32;
-                let item_w = (char_cnt * 16.5 + 30.0).max(52.0);
+                let item_w = (char_cnt * 16.5 * font_scale + 30.0 * font_scale).max(52.0 * font_scale);
                 if x + item_w > w - 10.0 && slot > 0 {
                     break;
                 }
@@ -995,19 +1059,19 @@ fn draw_window_contents(
                 let num_rect = D2D_RECT_F {
                     left: pill.left + 6.0,
                     top: pill.top,
-                    right: pill.left + 20.0,
+                    right: pill.left + 20.0 * font_scale.max(1.0),
                     bottom: pill.bottom,
                 };
                 draw_text(
-                    &rt,
+                    rt,
                     &format!("{}", slot + 1),
-                    &inner.font_small,
+                    &font_small,
                     &num_rect,
                     if is_selected { &on_accent_brush } else { &sub_brush },
                 );
 
                 let text_rect = D2D_RECT_F {
-                    left: pill.left + 20.0,
+                    left: pill.left + 20.0 * font_scale.max(1.0),
                     top: pill.top,
                     right: pill.right - 4.0,
                     bottom: pill.bottom,
@@ -1019,7 +1083,7 @@ fn draw_window_contents(
                 } else {
                     &text_brush
                 };
-                draw_text(&rt, &cand.text, &inner.font_cand, &text_rect, txt_brush);
+                draw_text(rt, &cand.text, &font_cand, &text_rect, txt_brush);
 
                 hit_boxes.push(HitBox {
                     rect: pill,
@@ -1033,7 +1097,203 @@ fn draw_window_contents(
     Ok(())
 }
 
-unsafe fn draw_text(
+/// Shared live candidate preview renderer embedded in the Appearance settings tab.
+pub(crate) fn draw_candidate_preview(
+    rt: &ID2D1HwndRenderTarget,
+    dwrite: &IDWriteFactory,
+    appearance: &AppearanceConfig,
+    rect: D2D_RECT_F,
+) -> Result<()> {
+    let colors = appearance.resolved_colors(is_system_dark_mode());
+    let alpha = (appearance.opacity.clamp(70, 100) as f32) / 100.0;
+    let palette = ThemePalette::from_colors(&colors, alpha);
+    let scale = appearance.clamped_font_scale();
+
+    let font_header = create_text_format(dwrite, 13.5 * scale, true, false)?;
+    let font_cand = create_text_format(dwrite, 15.5 * scale, false, false)?;
+    let font_small = create_text_format(dwrite, 11.5 * scale, false, false)?;
+    let font_center = create_text_format(dwrite, 12.0 * scale, true, true)?;
+
+    let card_h = (42.0 + 36.0 * scale + 8.0).min(rect.bottom - rect.top - 12.0);
+    let card_w = (rect.right - rect.left - 24.0).min(520.0);
+    let cx = rect.left + ((rect.right - rect.left) - card_w) * 0.5;
+    let cy = rect.top + ((rect.bottom - rect.top) - card_h) * 0.5;
+
+    unsafe {
+        // Subtle checkerboard backdrop so opacity slider effect is visually obvious
+        let checker_a = if colors.bg.is_dark() {
+            rgb_f(RgbColor::new(0x28, 0x2B, 0x33), 1.0)
+        } else {
+            rgb_f(RgbColor::new(0xE4, 0xE7, 0xEE), 1.0)
+        };
+        let checker_b = if colors.bg.is_dark() {
+            rgb_f(RgbColor::new(0x1E, 0x20, 0x27), 1.0)
+        } else {
+            rgb_f(RgbColor::new(0xF3, 0xF5, 0xF9), 1.0)
+        };
+        let brush_ca = rt.CreateSolidColorBrush(&checker_a, None)?;
+        let brush_cb = rt.CreateSolidColorBrush(&checker_b, None)?;
+        let tile = 14.0_f32;
+        let mut y = rect.top;
+        let mut row = 0usize;
+        while y < rect.bottom {
+            let mut x = rect.left;
+            let mut col = 0usize;
+            while x < rect.right {
+                let r = D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: (x + tile).min(rect.right),
+                    bottom: (y + tile).min(rect.bottom),
+                };
+                rt.FillRectangle(&r, if (row + col) % 2 == 0 { &brush_ca } else { &brush_cb });
+                x += tile;
+                col += 1;
+            }
+            y += tile;
+            row += 1;
+        }
+
+        let bg_brush = rt.CreateSolidColorBrush(&palette.bg, None)?;
+        let border_brush = rt.CreateSolidColorBrush(&palette.border, None)?;
+        let div_brush = rt.CreateSolidColorBrush(&palette.divider, None)?;
+        let accent_brush = rt.CreateSolidColorBrush(&palette.accent, None)?;
+        let accent_soft_brush = rt.CreateSolidColorBrush(&palette.accent_soft, None)?;
+        let text_brush = rt.CreateSolidColorBrush(&palette.text_primary, None)?;
+        let sub_brush = rt.CreateSolidColorBrush(&palette.text_secondary, None)?;
+        let on_accent_brush = rt.CreateSolidColorBrush(&palette.text_on_accent, None)?;
+        let eng_brush = rt.CreateSolidColorBrush(&palette.eng_badge, None)?;
+        let pill_brush = rt.CreateSolidColorBrush(&palette.pill_bg, None)?;
+
+        let card = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx,
+                top: cy,
+                right: cx + card_w,
+                bottom: cy + card_h,
+            },
+            radiusX: 10.0,
+            radiusY: 10.0,
+        };
+        rt.FillRoundedRectangle(&card, &bg_brush);
+        rt.DrawRoundedRectangle(&card, &border_brush, 1.2, None);
+
+        let badge_rect = D2D_RECT_F {
+            left: cx + 10.0,
+            top: cy + 7.0,
+            right: cx + 34.0,
+            bottom: cy + 29.0,
+        };
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: badge_rect,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            },
+            &accent_soft_brush,
+        );
+        draw_text(rt, "注", &font_center, &badge_rect, &accent_brush);
+
+        let header_rect = D2D_RECT_F {
+            left: badge_rect.right + 8.0,
+            top: cy + 4.0,
+            right: cx + card_w - 44.0,
+            bottom: cy + 32.0,
+        };
+        draw_text(rt, "ㄋㄧˇ ㄏㄠˇ", &font_header, &header_rect, &text_brush);
+
+        let toggle_rect = D2D_RECT_F {
+            left: cx + card_w - 34.0,
+            top: cy + 6.0,
+            right: cx + card_w - 8.0,
+            bottom: cy + 30.0,
+        };
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: toggle_rect,
+                radiusX: 5.0,
+                radiusY: 5.0,
+            },
+            &pill_brush,
+        );
+        draw_text(rt, "▼", &font_center, &toggle_rect, &sub_brush);
+
+        rt.FillRectangle(
+            &D2D_RECT_F {
+                left: cx + 10.0,
+                top: cy + 35.0,
+                right: cx + card_w - 10.0,
+                bottom: cy + 36.0,
+            },
+            &div_brush,
+        );
+
+        let sample_cands: &[(&str, bool, bool)] = &[
+            ("妳好", true, false),
+            ("你好", false, false),
+            ("擬好", false, false),
+            ("Swift", false, true),
+            ("你", false, false),
+        ];
+        let mut x = cx + 10.0;
+        let bar_top = cy + 42.0;
+        let bar_bottom = (cy + card_h - 8.0).max(bar_top + 28.0);
+        for (idx, &(word, is_sel, is_eng)) in sample_cands.iter().enumerate() {
+            let char_cnt = word.chars().count() as f32;
+            let item_w = (char_cnt * 16.5 * scale + 30.0 * scale).max(50.0 * scale);
+            if x + item_w > cx + card_w - 10.0 {
+                break;
+            }
+            let pill = D2D_RECT_F {
+                left: x,
+                top: bar_top,
+                right: x + item_w,
+                bottom: bar_bottom,
+            };
+            if is_sel {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: pill,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    },
+                    &accent_brush,
+                );
+            }
+            let num_rect = D2D_RECT_F {
+                left: pill.left + 6.0,
+                top: pill.top,
+                right: pill.left + 20.0 * scale.max(1.0),
+                bottom: pill.bottom,
+            };
+            draw_text(
+                rt,
+                &format!("{}", idx + 1),
+                &font_small,
+                &num_rect,
+                if is_sel { &on_accent_brush } else { &sub_brush },
+            );
+            let txt_rect = D2D_RECT_F {
+                left: pill.left + 20.0 * scale.max(1.0),
+                top: pill.top,
+                right: pill.right - 4.0,
+                bottom: pill.bottom,
+            };
+            let brush = if is_sel {
+                &on_accent_brush
+            } else if is_eng {
+                &eng_brush
+            } else {
+                &text_brush
+            };
+            draw_text(rt, word, &font_cand, &txt_rect, brush);
+            x += item_w + 5.0;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) unsafe fn draw_text(
     rt: &ID2D1HwndRenderTarget,
     text: &str,
     format: &IDWriteTextFormat,
