@@ -1,10 +1,20 @@
+# Build & distribution outputs
 target/
 /dist
 **/*.rs.bk
 *.pdb
-data/raw_gboard/*.apk
-data/raw_gboard/*.zip
-data/raw_gboard/*.pak
-data/compiled/*.bin
 *.log
+
+# Compiled dictionary & runtime user data
+data/compiled/*.bin
+data/compiled/*.json
 user_dict.json
+custom_words.json
+config.json
+
+# Gboard raw / extracted proprietary assets (keep README only)
+data/raw_gboard/*
+!data/raw_gboard/README.md
+
+# Raw source artwork (keep compiled icons only)
+icon/Gemini_Generated_Image_*.jpg
