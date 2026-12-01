@@ -56,10 +56,13 @@ const ID_EDIT_WORD: usize = 201;
 const ID_EDIT_READING: usize = 202;
 const ID_EDIT_SEARCH: usize = 203;
 const ID_EDIT_HEX: usize = 204;
+const ID_EDIT_PROFILE_NAME: usize = 205;
 
 #[derive(Debug, Clone)]
 pub struct SettingsSnapshot {
     pub config: EngineConfig,
+    pub custom_profiles: Vec<String>,
+    pub active_custom_profile: usize,
     pub custom_words: Vec<CustomWordEntry>,
     pub learned_word_count: usize,
     pub autostart_enabled: bool,
@@ -71,6 +74,22 @@ pub enum SettingsAction {
     SaveUserDict,
     ClearUserDict,
     SetAutostart(bool),
+    SwitchCustomProfile {
+        index: usize,
+    },
+    CreateCustomProfile {
+        name: String,
+    },
+    RenameCustomProfile {
+        index: usize,
+        name: String,
+    },
+    DuplicateCustomProfile {
+        index: usize,
+    },
+    DeleteCustomProfile {
+        index: usize,
+    },
     UpsertCustomWord {
         word: String,
         syllables: Vec<Syllable>,
@@ -95,6 +114,12 @@ pub enum SettingsAction {
     ExportCustomWords {
         path: PathBuf,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileEditMode {
+    Create,
+    Rename(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,7 +196,16 @@ enum HitAction {
     SaveUserDict,
     ClearUserDict,
     ToggleAutostart,
-    // Custom words tab
+    // Custom words tab — profiles
+    SwitchCustomProfile(usize),
+    ScrollProfiles(isize),
+    BeginCreateProfile,
+    BeginRenameProfile,
+    SubmitProfileEdit,
+    CancelProfileEdit,
+    DuplicateProfile,
+    DeleteProfile,
+    // Custom words tab — words
     SelectEditorPriority(u8),
     SubmitCustomWord,
     CancelEditCustomWord,
@@ -211,6 +245,7 @@ struct SettingsInner {
     edit_reading: Cell<HWND>,
     edit_search: Cell<HWND>,
     edit_hex: Cell<HWND>,
+    edit_profile_name: Cell<HWND>,
     edit_font: Cell<HFONT>,
     edit_bg_brush: Cell<HBRUSH>,
     edit_bg_rgb: Cell<RgbColor>,
@@ -222,7 +257,9 @@ struct SettingsInner {
     hover_index: Cell<Option<usize>>,
     // General tab status message
     general_status: RefCell<String>,
-    // Custom words tab editor state
+    // Custom words tab profile & editor state
+    profile_edit_mode: Cell<Option<ProfileEditMode>>,
+    profile_scroll_start: Cell<usize>,
     editor_priority: Cell<u8>,
     editing_index: Cell<Option<usize>>,
     reading_manual: Cell<bool>,
@@ -289,6 +326,7 @@ impl SettingsWindow {
             edit_reading: Cell::new(HWND::default()),
             edit_search: Cell::new(HWND::default()),
             edit_hex: Cell::new(HWND::default()),
+            edit_profile_name: Cell::new(HWND::default()),
             edit_font: Cell::new(HFONT::default()),
             edit_bg_brush: Cell::new(init_brush),
             edit_bg_rgb: Cell::new(init_palette.raw_pill_bg),
@@ -298,6 +336,8 @@ impl SettingsWindow {
             hit_regions: RefCell::new(Vec::new()),
             hover_index: Cell::new(None),
             general_status: RefCell::new(String::new()),
+            profile_edit_mode: Cell::new(None),
+            profile_scroll_start: Cell::new(0),
             editor_priority: Cell::new(1),
             editing_index: Cell::new(None),
             reading_manual: Cell::new(false),
@@ -349,11 +389,14 @@ impl SettingsWindow {
             let edit_reading = create_edit(hwnd, hinstance, ID_EDIT_READING, edit_style, font)?;
             let edit_search = create_edit(hwnd, hinstance, ID_EDIT_SEARCH, edit_style, font)?;
             let edit_hex = create_edit(hwnd, hinstance, ID_EDIT_HEX, edit_style, font)?;
+            let edit_profile_name =
+                create_edit(hwnd, hinstance, ID_EDIT_PROFILE_NAME, edit_style, font)?;
 
             inner_ref.edit_word.set(edit_word);
             inner_ref.edit_reading.set(edit_reading);
             inner_ref.edit_search.set(edit_search);
             inner_ref.edit_hex.set(edit_hex);
+            inner_ref.edit_profile_name.set(edit_profile_name);
 
             sync_dwm_dark_titlebar(hwnd, inner_ref);
             layout_child_edits(hwnd, inner_ref);
@@ -374,6 +417,19 @@ impl SettingsWindow {
 
     pub fn sync_snapshot(&self, snapshot: SettingsSnapshot) {
         let inner = unsafe { &*self.inner_ptr };
+        let prev_active = inner.snapshot.borrow().active_custom_profile;
+        let next_active = snapshot.active_custom_profile;
+        let max_start = snapshot.custom_profiles.len().saturating_sub(1);
+        let cur_start = inner.profile_scroll_start.get().min(max_start);
+        if next_active < cur_start {
+            inner.profile_scroll_start.set(next_active);
+        } else {
+            inner.profile_scroll_start.set(cur_start);
+        }
+        if prev_active != next_active {
+            inner.editing_index.set(None);
+            inner.list_scroll.set(0.0);
+        }
         *inner.snapshot.borrow_mut() = snapshot;
         sync_dwm_dark_titlebar(self.hwnd, inner);
         refresh_edit_brush(inner);
@@ -426,8 +482,18 @@ impl SettingsWindow {
         let edit_reading = inner.edit_reading.get();
         let edit_search = inner.edit_search.get();
         let edit_hex = inner.edit_hex.get();
+        let edit_profile_name = inner.edit_profile_name.get();
 
-        if target == edit_word || target == edit_reading {
+        if target == edit_profile_name {
+            if vk == VK_RETURN.0 {
+                submit_profile_name_edit(self.hwnd, inner);
+                return true;
+            }
+            if vk == VK_ESCAPE.0 {
+                cancel_profile_name_edit(self.hwnd, inner);
+                return true;
+            }
+        } else if target == edit_word || target == edit_reading {
             if vk == VK_RETURN.0 {
                 submit_custom_word_form(self.hwnd, inner);
                 return true;
@@ -629,6 +695,7 @@ fn refresh_edit_brush(inner: &SettingsInner) {
             inner.edit_reading.get(),
             inner.edit_search.get(),
             inner.edit_hex.get(),
+            inner.edit_profile_name.get(),
         ] {
             if !h.is_invalid() {
                 unsafe {
@@ -660,9 +727,11 @@ fn layout_child_edits(hwnd: HWND, inner: &SettingsInner) {
 
     let tab = inner.tab.get();
     let show_custom = tab == SettingsTab::CustomWords;
-    place(inner.edit_word.get(), 46.0, 117.0, 180.0, 22.0, show_custom);
-    place(inner.edit_reading.get(), 254.0, 117.0, 360.0, 22.0, show_custom);
-    place(inner.edit_search.get(), 52.0, 244.0, 282.0, 22.0, show_custom);
+    let show_profile_edit = show_custom && inner.profile_edit_mode.get().is_some();
+    place(inner.edit_profile_name.get(), 162.0, 89.0, 392.0, 22.0, show_profile_edit);
+    place(inner.edit_word.get(), 46.0, 169.0, 180.0, 22.0, show_custom);
+    place(inner.edit_reading.get(), 254.0, 169.0, 360.0, 22.0, show_custom);
+    place(inner.edit_search.get(), 52.0, 290.0, 282.0, 22.0, show_custom);
 
     if tab == SettingsTab::Appearance
         && let Some(slot) = inner.editing_hex_slot.get()
@@ -807,6 +876,7 @@ fn handle_click_action(hwnd: HWND, inner: &SettingsInner, action: HitAction) {
             if inner.tab.get() != t {
                 inner.tab.set(t);
                 inner.hover_index.set(None);
+                inner.profile_edit_mode.set(None);
                 layout_child_edits(hwnd, inner);
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -880,6 +950,103 @@ fn handle_click_action(hwnd: HWND, inner: &SettingsInner, action: HitAction) {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
         }
+        HitAction::SwitchCustomProfile(index) => {
+            inner.profile_edit_mode.set(None);
+            inner.editing_index.set(None);
+            inner.reading_manual.set(false);
+            inner.editor_priority.set(1);
+            inner.list_scroll.set(0.0);
+            set_edit_text(inner, inner.edit_word.get(), "");
+            set_edit_text(inner, inner.edit_reading.get(), "");
+            layout_child_edits(hwnd, inner);
+            emit_action(inner, SettingsAction::SwitchCustomProfile { index });
+        }
+        HitAction::ScrollProfiles(delta) => {
+            let count = inner.snapshot.borrow().custom_profiles.len();
+            let cur = inner.profile_scroll_start.get() as isize;
+            let next = (cur + delta).clamp(0, count.saturating_sub(1) as isize) as usize;
+            inner.profile_scroll_start.set(next);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        HitAction::BeginCreateProfile => {
+            inner.profile_edit_mode.set(Some(ProfileEditMode::Create));
+            set_edit_text(inner, inner.edit_profile_name.get(), "");
+            layout_child_edits(hwnd, inner);
+            *inner.custom_status.borrow_mut() =
+                "請輸入新設定檔名稱（例如「工作用」、「聊天用」），按 Enter 或點擊確認建立。".into();
+            unsafe {
+                let _ = SetFocus(Some(inner.edit_profile_name.get()));
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        HitAction::BeginRenameProfile => {
+            let (idx, cur_name) = {
+                let snap = inner.snapshot.borrow();
+                let idx = snap.active_custom_profile;
+                let name = snap.custom_profiles.get(idx).cloned().unwrap_or_default();
+                (idx, name)
+            };
+            inner.profile_edit_mode.set(Some(ProfileEditMode::Rename(idx)));
+            set_edit_text(inner, inner.edit_profile_name.get(), &cur_name);
+            layout_child_edits(hwnd, inner);
+            *inner.custom_status.borrow_mut() =
+                format!("正在重新命名設定檔「{}」，修改後按 Enter 或點擊確認。", cur_name);
+            unsafe {
+                let _ = SetFocus(Some(inner.edit_profile_name.get()));
+                SendMessageW(
+                    inner.edit_profile_name.get(),
+                    EM_SETSEL,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(-1)),
+                );
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        HitAction::SubmitProfileEdit => {
+            submit_profile_name_edit(hwnd, inner);
+        }
+        HitAction::CancelProfileEdit => {
+            cancel_profile_name_edit(hwnd, inner);
+        }
+        HitAction::DuplicateProfile => {
+            let idx = inner.snapshot.borrow().active_custom_profile;
+            emit_action(inner, SettingsAction::DuplicateCustomProfile { index: idx });
+        }
+        HitAction::DeleteProfile => {
+            let (can_delete, idx, name, word_count) = {
+                let snap = inner.snapshot.borrow();
+                let idx = snap.active_custom_profile;
+                let name = snap.custom_profiles.get(idx).cloned().unwrap_or_default();
+                (snap.custom_profiles.len() > 1, idx, name, snap.custom_words.len())
+            };
+            if !can_delete {
+                *inner.custom_status.borrow_mut() = "⚠ 至少須保留一個設定檔，無法刪除。".into();
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return;
+            }
+            let prompt = format!(
+                "確定要刪除優先字詞設定檔「{}」嗎？（內含 {} 筆優先字詞，刪除後無法復原）",
+                name, word_count
+            );
+            let wide_prompt: Vec<u16> = prompt.encode_utf16().chain(Some(0)).collect();
+            let res = unsafe {
+                MessageBoxW(
+                    Some(hwnd),
+                    PCWSTR(wide_prompt.as_ptr()),
+                    w!("刪除優先字詞設定檔"),
+                    MB_YESNO | MB_ICONWARNING,
+                )
+            };
+            if res == IDYES {
+                inner.editing_index.set(None);
+                inner.list_scroll.set(0.0);
+                emit_action(inner, SettingsAction::DeleteCustomProfile { index: idx });
+            }
+        }
         HitAction::SelectEditorPriority(p) => {
             inner.editor_priority.set(p.clamp(1, 9));
             unsafe {
@@ -901,12 +1068,18 @@ fn handle_click_action(hwnd: HWND, inner: &SettingsInner, action: HitAction) {
             }
         }
         HitAction::ImportCustomWords => {
-            if let Some(path) = open_file_dialog(hwnd, false) {
+            if let Some(path) = open_file_dialog(hwnd, false, None) {
                 emit_action(inner, SettingsAction::ImportCustomWords { path });
             }
         }
         HitAction::ExportCustomWords => {
-            if let Some(path) = open_file_dialog(hwnd, true) {
+            let active_name = {
+                let snap = inner.snapshot.borrow();
+                snap.custom_profiles
+                    .get(snap.active_custom_profile)
+                    .cloned()
+            };
+            if let Some(path) = open_file_dialog(hwnd, true, active_name.as_deref()) {
                 emit_action(inner, SettingsAction::ExportCustomWords { path });
             }
         }
@@ -1003,6 +1176,44 @@ fn handle_click_action(hwnd: HWND, inner: &SettingsInner, action: HitAction) {
                 c.appearance = AppearanceConfig::default();
             });
         }
+    }
+}
+
+fn submit_profile_name_edit(hwnd: HWND, inner: &SettingsInner) {
+    let Some(mode) = inner.profile_edit_mode.get() else {
+        return;
+    };
+    let name = get_edit_text(inner.edit_profile_name.get()).trim().to_string();
+    if name.is_empty() {
+        *inner.custom_status.borrow_mut() = "⚠ 設定檔名稱不能為空。".into();
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        return;
+    }
+    inner.profile_edit_mode.set(None);
+    layout_child_edits(hwnd, inner);
+    match mode {
+        ProfileEditMode::Create => {
+            inner.editing_index.set(None);
+            inner.list_scroll.set(0.0);
+            emit_action(inner, SettingsAction::CreateCustomProfile { name });
+        }
+        ProfileEditMode::Rename(index) => {
+            emit_action(inner, SettingsAction::RenameCustomProfile { index, name });
+        }
+    }
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+fn cancel_profile_name_edit(hwnd: HWND, inner: &SettingsInner) {
+    inner.profile_edit_mode.set(None);
+    layout_child_edits(hwnd, inner);
+    *inner.custom_status.borrow_mut() = "已取消設定檔名稱編輯。".into();
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -1124,12 +1335,26 @@ fn open_color_picker(hwnd: HWND, inner: &SettingsInner, initial: RgbColor) -> Op
     }
 }
 
-fn open_file_dialog(hwnd: HWND, save: bool) -> Option<PathBuf> {
+fn open_file_dialog(hwnd: HWND, save: bool, profile_hint: Option<&str>) -> Option<PathBuf> {
     let mut file_buf = [0u16; 1024];
     if save {
-        let default_name: Vec<u16> = OsStr::new("swiftbopo_custom_words.json")
-            .encode_wide()
-            .collect();
+        let default_filename = match profile_hint.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(p) => {
+                let safe: String = p
+                    .chars()
+                    .map(|c| {
+                        if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                            '_'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                format!("swiftbopo_custom_words_{}.json", safe)
+            }
+            None => "swiftbopo_custom_words.json".to_string(),
+        };
+        let default_name: Vec<u16> = OsStr::new(&default_filename).encode_wide().collect();
         let n = default_name.len().min(file_buf.len() - 1);
         file_buf[..n].copy_from_slice(&default_name[..n]);
     }
@@ -1205,6 +1430,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     inner.edit_reading.get(),
                     inner.edit_search.get(),
                     inner.edit_hex.get(),
+                    inner.edit_profile_name.get(),
                 ] {
                     unsafe {
                         SendMessageW(
@@ -1316,7 +1542,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     let delta = ((wparam.0 >> 16) as u16) as i16 as f32;
                     let total_rows = filtered_custom_indices(inner).len();
                     let content_h = total_rows as f32 * 36.0;
-                    let view_h = 296.0_f32;
+                    let view_h = 252.0_f32;
                     let max_scroll = (content_h - view_h).max(0.0);
                     let next = (inner.list_scroll.get() - (delta / 120.0) * 54.0).clamp(0.0, max_scroll);
                     inner.list_scroll.set(next);
@@ -2061,6 +2287,294 @@ unsafe fn draw_tab_custom_words(
     hits: &mut Vec<HitRegion>,
 ) {
     unsafe {
+        // Card 0: Profile Switcher & Management Bar
+        draw_card(
+            rt,
+            b,
+            &inner.font_section,
+            D2D_RECT_F {
+                left: 24.0,
+                top: 76.0,
+                right: WIN_W - 24.0,
+                bottom: 124.0,
+            },
+            "",
+        );
+
+        if let Some(edit_mode) = inner.profile_edit_mode.get() {
+            let prompt_label = match edit_mode {
+                ProfileEditMode::Create => "新設定檔名稱",
+                ProfileEditMode::Rename(_) => "重新命名設定檔",
+            };
+            draw_text(
+                rt,
+                prompt_label,
+                &inner.font_body,
+                &D2D_RECT_F {
+                    left: 38.0,
+                    top: 86.0,
+                    right: 152.0,
+                    bottom: 114.0,
+                },
+                &b.text,
+            );
+            let name_frame = D2D_RECT_F {
+                left: 156.0,
+                top: 84.0,
+                right: 560.0,
+                bottom: 116.0,
+            };
+            let nrr = D2D1_ROUNDED_RECT {
+                rect: name_frame,
+                radiusX: 7.0,
+                radiusY: 7.0,
+            };
+            rt.FillRoundedRectangle(&nrr, &b.pill);
+            rt.DrawRoundedRectangle(&nrr, &b.accent, 1.4, None);
+
+            let ok_rect = D2D_RECT_F {
+                left: 570.0,
+                top: 85.0,
+                right: 660.0,
+                bottom: 115.0,
+            };
+            draw_pill_button(
+                rt,
+                b,
+                &inner.font_center_small,
+                ok_rect,
+                "確認",
+                true,
+                hover == Some(hits.len()),
+                false,
+            );
+            hits.push(HitRegion {
+                rect: ok_rect,
+                action: HitAction::SubmitProfileEdit,
+            });
+
+            let cancel_rect = D2D_RECT_F {
+                left: 668.0,
+                top: 85.0,
+                right: WIN_W - 36.0,
+                bottom: 115.0,
+            };
+            draw_pill_button(
+                rt,
+                b,
+                &inner.font_center_small,
+                cancel_rect,
+                "取消",
+                false,
+                hover == Some(hits.len()),
+                false,
+            );
+            hits.push(HitRegion {
+                rect: cancel_rect,
+                action: HitAction::CancelProfileEdit,
+            });
+        } else {
+            draw_text(
+                rt,
+                "設定檔",
+                &inner.font_body,
+                &D2D_RECT_F {
+                    left: 38.0,
+                    top: 86.0,
+                    right: 90.0,
+                    bottom: 114.0,
+                },
+                &b.sub,
+            );
+
+            let profiles = &snap.custom_profiles;
+            let count = profiles.len();
+            let mut start = inner.profile_scroll_start.get().min(count.saturating_sub(1));
+            inner.profile_scroll_start.set(start);
+
+            let strip_left = 92.0_f32;
+            let strip_right = 548.0_f32;
+            let mut x = strip_left;
+
+            if start > 0 {
+                let prev_rect = D2D_RECT_F {
+                    left: x,
+                    top: 86.0,
+                    right: x + 22.0,
+                    bottom: 114.0,
+                };
+                draw_pill_button(
+                    rt,
+                    b,
+                    &inner.font_center_small,
+                    prev_rect,
+                    "‹",
+                    false,
+                    hover == Some(hits.len()),
+                    false,
+                );
+                hits.push(HitRegion {
+                    rect: prev_rect,
+                    action: HitAction::ScrollProfiles(-1),
+                });
+                x += 26.0;
+            }
+
+            let mut overflow_right = false;
+            let reserve_next = 26.0_f32;
+            for (idx, name) in profiles.iter().enumerate().skip(start) {
+                let est_w: f32 = name
+                    .chars()
+                    .map(|c| if c.is_ascii() { 7.5 } else { 13.0 })
+                    .sum::<f32>()
+                    + 22.0;
+                let pill_w = est_w.clamp(52.0, 148.0);
+                let has_more_after = idx + 1 < count;
+                let max_x = if has_more_after {
+                    strip_right - reserve_next
+                } else {
+                    strip_right
+                };
+                if x + pill_w > max_x && idx > start {
+                    overflow_right = true;
+                    break;
+                }
+                let rect = D2D_RECT_F {
+                    left: x,
+                    top: 86.0,
+                    right: (x + pill_w).min(max_x),
+                    bottom: 114.0,
+                };
+                draw_pill_button(
+                    rt,
+                    b,
+                    &inner.font_center_small,
+                    rect,
+                    name,
+                    snap.active_custom_profile == idx,
+                    hover == Some(hits.len()),
+                    false,
+                );
+                hits.push(HitRegion {
+                    rect,
+                    action: HitAction::SwitchCustomProfile(idx),
+                });
+                x = rect.right + 6.0;
+            }
+
+            if overflow_right {
+                let next_rect = D2D_RECT_F {
+                    left: strip_right - 22.0,
+                    top: 86.0,
+                    right: strip_right,
+                    bottom: 114.0,
+                };
+                draw_pill_button(
+                    rt,
+                    b,
+                    &inner.font_center_small,
+                    next_rect,
+                    "›",
+                    false,
+                    hover == Some(hits.len()),
+                    false,
+                );
+                hits.push(HitRegion {
+                    rect: next_rect,
+                    action: HitAction::ScrollProfiles(1),
+                });
+            }
+
+            // Management buttons on the right
+            let add_rect = D2D_RECT_F {
+                left: 556.0,
+                top: 86.0,
+                right: 608.0,
+                bottom: 114.0,
+            };
+            draw_pill_button(
+                rt,
+                b,
+                &inner.font_center_small,
+                add_rect,
+                "+ 新增",
+                false,
+                hover == Some(hits.len()),
+                false,
+            );
+            hits.push(HitRegion {
+                rect: add_rect,
+                action: HitAction::BeginCreateProfile,
+            });
+
+            let rename_rect = D2D_RECT_F {
+                left: 614.0,
+                top: 86.0,
+                right: 660.0,
+                bottom: 114.0,
+            };
+            draw_pill_button(
+                rt,
+                b,
+                &inner.font_center_small,
+                rename_rect,
+                "改名",
+                false,
+                hover == Some(hits.len()),
+                false,
+            );
+            hits.push(HitRegion {
+                rect: rename_rect,
+                action: HitAction::BeginRenameProfile,
+            });
+
+            let dup_rect = D2D_RECT_F {
+                left: 666.0,
+                top: 86.0,
+                right: 712.0,
+                bottom: 114.0,
+            };
+            draw_pill_button(
+                rt,
+                b,
+                &inner.font_center_small,
+                dup_rect,
+                "複製",
+                false,
+                hover == Some(hits.len()),
+                false,
+            );
+            hits.push(HitRegion {
+                rect: dup_rect,
+                action: HitAction::DuplicateProfile,
+            });
+
+            let del_rect = D2D_RECT_F {
+                left: 718.0,
+                top: 86.0,
+                right: WIN_W - 36.0,
+                bottom: 114.0,
+            };
+            let can_delete = count > 1;
+            draw_pill_button(
+                rt,
+                b,
+                &inner.font_center_small,
+                del_rect,
+                "刪除",
+                false,
+                can_delete && hover == Some(hits.len()),
+                can_delete,
+            );
+            if can_delete {
+                hits.push(HitRegion {
+                    rect: del_rect,
+                    action: HitAction::DeleteProfile,
+                });
+            }
+            let _ = &mut start;
+        }
+
         // Card 1: Add / Edit Priority Word
         draw_card(
             rt,
@@ -2068,9 +2582,9 @@ unsafe fn draw_tab_custom_words(
             &inner.font_section,
             D2D_RECT_F {
                 left: 24.0,
-                top: 78.0,
+                top: 132.0,
                 right: WIN_W - 24.0,
-                bottom: 224.0,
+                bottom: 274.0,
             },
             "",
         );
@@ -2081,9 +2595,9 @@ unsafe fn draw_tab_custom_words(
             &inner.font_small,
             &D2D_RECT_F {
                 left: 40.0,
-                top: 88.0,
+                top: 140.0,
                 right: 236.0,
-                bottom: 108.0,
+                bottom: 160.0,
             },
             &b.sub,
         );
@@ -2093,9 +2607,9 @@ unsafe fn draw_tab_custom_words(
             &inner.font_small,
             &D2D_RECT_F {
                 left: 248.0,
-                top: 88.0,
+                top: 140.0,
                 right: 622.0,
-                bottom: 108.0,
+                bottom: 160.0,
             },
             &b.sub,
         );
@@ -2104,15 +2618,15 @@ unsafe fn draw_tab_custom_words(
         for frame in [
             D2D_RECT_F {
                 left: 40.0,
-                top: 111.0,
+                top: 163.0,
                 right: 234.0,
-                bottom: 145.0,
+                bottom: 197.0,
             },
             D2D_RECT_F {
                 left: 248.0,
-                top: 111.0,
+                top: 163.0,
                 right: 622.0,
-                bottom: 145.0,
+                bottom: 197.0,
             },
         ] {
             let rr = D2D1_ROUNDED_RECT {
@@ -2127,9 +2641,9 @@ unsafe fn draw_tab_custom_words(
         let is_editing = inner.editing_index.get().is_some();
         let submit_rect = D2D_RECT_F {
             left: 634.0,
-            top: 111.0,
+            top: 163.0,
             right: WIN_W - 40.0,
-            bottom: 145.0,
+            bottom: 197.0,
         };
         draw_pill_button(
             rt,
@@ -2149,13 +2663,13 @@ unsafe fn draw_tab_custom_words(
         // Priority selector 1..=9
         draw_text(
             rt,
-            "優先度（1 最優先 → 9）",
+            "優先順位（選字欄 1～9）",
             &inner.font_body,
             &D2D_RECT_F {
                 left: 40.0,
-                top: 156.0,
+                top: 206.0,
                 right: 204.0,
-                bottom: 186.0,
+                bottom: 236.0,
             },
             &b.text,
         );
@@ -2164,9 +2678,9 @@ unsafe fn draw_tab_custom_words(
             let x = 206.0 + (p - 1) as f32 * 36.0;
             let rect = D2D_RECT_F {
                 left: x,
-                top: 157.0,
+                top: 207.0,
                 right: x + 31.0,
-                bottom: 185.0,
+                bottom: 235.0,
             };
             draw_pill_button(
                 rt,
@@ -2187,9 +2701,9 @@ unsafe fn draw_tab_custom_words(
         if is_editing {
             let cancel_rect = D2D_RECT_F {
                 left: 634.0,
-                top: 157.0,
+                top: 207.0,
                 right: WIN_W - 40.0,
-                bottom: 185.0,
+                bottom: 235.0,
             };
             draw_pill_button(
                 rt,
@@ -2214,9 +2728,9 @@ unsafe fn draw_tab_custom_words(
             &inner.font_small,
             &D2D_RECT_F {
                 left: 40.0,
-                top: 194.0,
+                top: 244.0,
                 right: WIN_W - 40.0,
-                bottom: 216.0,
+                bottom: 266.0,
             },
             &b.sub,
         );
@@ -2224,9 +2738,9 @@ unsafe fn draw_tab_custom_words(
         // Search & Import/Export toolbar
         let search_frame = D2D_RECT_F {
             left: 24.0,
-            top: 238.0,
+            top: 284.0,
             right: 342.0,
-            bottom: 272.0,
+            bottom: 318.0,
         };
         let srr = D2D1_ROUNDED_RECT {
             rect: search_frame,
@@ -2241,9 +2755,9 @@ unsafe fn draw_tab_custom_words(
             &inner.font_center_small,
             &D2D_RECT_F {
                 left: 28.0,
-                top: 240.0,
+                top: 286.0,
                 right: 50.0,
-                bottom: 270.0,
+                bottom: 316.0,
             },
             &b.sub,
         );
@@ -2260,18 +2774,18 @@ unsafe fn draw_tab_custom_words(
             &inner.font_small,
             &D2D_RECT_F {
                 left: 354.0,
-                top: 240.0,
+                top: 286.0,
                 right: 536.0,
-                bottom: 270.0,
+                bottom: 316.0,
             },
             &b.sub,
         );
 
         let import_rect = D2D_RECT_F {
             left: 540.0,
-            top: 240.0,
+            top: 286.0,
             right: 654.0,
-            bottom: 270.0,
+            bottom: 316.0,
         };
         draw_pill_button(
             rt,
@@ -2290,9 +2804,9 @@ unsafe fn draw_tab_custom_words(
 
         let export_rect = D2D_RECT_F {
             left: 662.0,
-            top: 240.0,
+            top: 286.0,
             right: WIN_W - 24.0,
-            bottom: 270.0,
+            bottom: 316.0,
         };
         draw_pill_button(
             rt,
@@ -2312,7 +2826,7 @@ unsafe fn draw_tab_custom_words(
         // List Card
         let list_card = D2D_RECT_F {
             left: 24.0,
-            top: 282.0,
+            top: 326.0,
             right: WIN_W - 24.0,
             bottom: 620.0,
         };
@@ -2325,9 +2839,9 @@ unsafe fn draw_tab_custom_words(
             &inner.font_small,
             &D2D_RECT_F {
                 left: 40.0,
-                top: 288.0,
+                top: 332.0,
                 right: 150.0,
-                bottom: 312.0,
+                bottom: 356.0,
             },
             &b.sub,
         );
@@ -2337,9 +2851,9 @@ unsafe fn draw_tab_custom_words(
             &inner.font_small,
             &D2D_RECT_F {
                 left: 164.0,
-                top: 288.0,
+                top: 332.0,
                 right: 340.0,
-                bottom: 312.0,
+                bottom: 356.0,
             },
             &b.sub,
         );
@@ -2349,9 +2863,9 @@ unsafe fn draw_tab_custom_words(
             &inner.font_small,
             &D2D_RECT_F {
                 left: 348.0,
-                top: 288.0,
+                top: 332.0,
                 right: 604.0,
-                bottom: 312.0,
+                bottom: 356.0,
             },
             &b.sub,
         );
@@ -2361,23 +2875,23 @@ unsafe fn draw_tab_custom_words(
             &inner.font_small,
             &D2D_RECT_F {
                 left: 620.0,
-                top: 288.0,
+                top: 332.0,
                 right: 760.0,
-                bottom: 312.0,
+                bottom: 356.0,
             },
             &b.sub,
         );
         rt.FillRectangle(
             &D2D_RECT_F {
                 left: 32.0,
-                top: 315.0,
+                top: 359.0,
                 right: WIN_W - 32.0,
-                bottom: 316.0,
+                bottom: 360.0,
             },
             &b.divider,
         );
 
-        let view_top = 318.0_f32;
+        let view_top = 362.0_f32;
         let view_bottom = 614.0_f32;
         let view_h = view_bottom - view_top;
         let row_h = 36.0_f32;
@@ -2386,16 +2900,16 @@ unsafe fn draw_tab_custom_words(
             draw_text(
                 rt,
                 if snap.custom_words.is_empty() {
-                    "尚未新增自訂優先字詞。請在上方輸入字詞並選擇優先度 1～9 加入清單。"
+                    "此設定檔尚未新增自訂優先字詞。請在上方輸入字詞並選擇優先度 1～9 加入清單。"
                 } else {
                     "找不到符合搜尋條件的自訂優先字詞。"
                 },
                 &inner.font_center_small,
                 &D2D_RECT_F {
                     left: 40.0,
-                    top: 420.0,
+                    top: 462.0,
                     right: WIN_W - 40.0,
-                    bottom: 460.0,
+                    bottom: 502.0,
                 },
                 &b.sub,
             );

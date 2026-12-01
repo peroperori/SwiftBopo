@@ -167,7 +167,7 @@ pub fn decode_with_custom(
                     boundaries: next_bounds,
                     last_word: Some(edge.word.clone()),
                     used_non_exact: state.used_non_exact || edge.is_abbrev || edge.is_typo,
-                    has_custom: state.has_custom || edge.custom_priority.is_some(),
+                    has_custom: state.has_custom || edge.custom_priority == Some(1),
                 });
             }
         }
@@ -185,9 +185,6 @@ pub fn decode_with_custom(
     // Evaluate English mixed-input branch
     let eng_candidates = build_english_candidates(raw_keys, key_len, dict);
 
-    let mut final_candidates: Vec<Candidate> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
     // Check if an exact English word clearly dominates (e.g. user typed "google" / "github" / "windows" / "rust"
     // where Zhuyin can only decode via abbreviated/typo edges or fragmented low-confidence splits)
     let best_full_zh = beams[key_len].first();
@@ -204,63 +201,95 @@ pub fn decode_with_custom(
             exact && (best_full_zh.is_none() || best_zh_used_non_exact || best_zh_score_per_key < -5.8)
         });
 
+    // Track 2: Prefix candidates starting at key index 0 (for Gboard progressive selection)
+    // `all_prefix_edges` retains every exact dictionary word/character (without Viterbi's per-span cap)
+    // and already applies `tone_filter` before deduplicating heteronyms (破音字).
+    //
+    // Custom priority words (1..=9) are pinned to their corresponding 1-based slot (index `priority - 1`)
+    // in the candidate bar rather than unconditionally outranking system predictions:
+    // - Priority 1 takes slot #1 (and boosts Viterbi).
+    // - Priorities 2..=9 leave system predictions #1..(priority-1) intact and take slots #2..#9.
+    let mut pinned_edges: Vec<&WordEdge> = all_prefix_edges
+        .iter()
+        .filter(|e| e.custom_priority.is_some())
+        .collect();
+    pinned_edges.sort_by(|a, b| {
+        let a_prio = a.custom_priority.unwrap_or(10);
+        let b_prio = b.custom_priority.unwrap_or(10);
+        let a_partial = a.end < key_len;
+        let b_partial = b.end < key_len;
+        a_prio
+            .cmp(&b_prio)
+            .then_with(|| a_partial.cmp(&b_partial))
+            .then_with(|| prefix_sort_score(b).total_cmp(&prefix_sort_score(a)))
+    });
+
+    let mut pinned_texts: HashSet<String> = HashSet::new();
+    let mut dedup_pinned: Vec<&WordEdge> = Vec::new();
+    for edge in pinned_edges {
+        if pinned_texts.insert(edge.word.clone()) {
+            dedup_pinned.push(edge);
+        }
+    }
+
+    let has_full_sentence_candidate = tone_filter.is_none()
+        && (promote_english_first
+            || beams[key_len]
+                .iter()
+                .take(2)
+                .any(|h| !pinned_texts.contains(&h.words.concat())));
+
+    let mut pinned_slots: Vec<(usize, Candidate)> = dedup_pinned
+        .into_iter()
+        .map(|edge| {
+            let prio = edge.custom_priority.unwrap_or(9);
+            let raw_idx = (prio as usize).saturating_sub(1);
+            // A shorter prefix custom word (e.g. `妳` while typing `ㄋㄧˇㄏㄠˇ`) should never
+            // displace a full-sentence prediction (`妳好` / `你好`) from slot #1.
+            let target_idx = if edge.end < key_len && has_full_sentence_candidate {
+                raw_idx.max(1)
+            } else {
+                raw_idx
+            };
+            (
+                target_idx,
+                Candidate {
+                    text: edge.word.clone(),
+                    consumed_keys: edge.end,
+                    syllables: edge.syllables.clone(),
+                    segments: vec![edge.word.clone()],
+                    kind: CandidateKind::PrefixWord,
+                    score: edge.base_score,
+                },
+            )
+        })
+        .collect();
+    pinned_slots.sort_by_key(|(target_idx, _)| *target_idx);
+
+    let mut normal_candidates: Vec<Candidate> = Vec::new();
+    let mut seen: HashSet<String> = pinned_texts;
+
     if promote_english_first
         && let Some(eng) = eng_candidates.first()
         && seen.insert(eng.text.clone())
     {
-        final_candidates.push(eng.clone());
+        normal_candidates.push(eng.clone());
     }
 
     // Track 1: Full-sentence Viterbi prediction(s)
     if tone_filter.is_none() {
-        for (idx, hyp) in beams[key_len].iter().take(2).enumerate() {
+        for hyp in beams[key_len].iter().take(2) {
             let text = hyp.words.concat();
             if seen.insert(text.clone()) {
-                final_candidates.push(Candidate {
+                normal_candidates.push(Candidate {
                     text,
                     consumed_keys: key_len,
                     syllables: hyp.syllables.clone(),
                     segments: hyp.words.clone(),
-                    kind: if idx == 0 && !promote_english_first {
-                        CandidateKind::FullSentence
-                    } else {
-                        CandidateKind::FullSentence
-                    },
+                    kind: CandidateKind::FullSentence,
                     score: hyp.score,
                 });
             }
-        }
-    }
-
-    // Track 2: Prefix candidates starting at key index 0 (for Gboard progressive selection)
-    // `all_prefix_edges` retains every exact dictionary word/character (without Viterbi's per-span cap)
-    // and already applies `tone_filter` before deduplicating heteronyms (破音字).
-    let mut prefix_edges: Vec<&WordEdge> = all_prefix_edges.iter().collect();
-
-    // Sort prefix words: custom priority words (1..=9) strictly precede normal words;
-    // within custom words, sort strictly by priority 1 -> 9 (non-typo before typo).
-    prefix_edges.sort_by(|a, b| {
-        let a_tier = (a.is_typo, a.custom_priority.is_none(), a.custom_priority.unwrap_or(10));
-        let b_tier = (b.is_typo, b.custom_priority.is_none(), b.custom_priority.unwrap_or(10));
-        a_tier
-            .cmp(&b_tier)
-            .then_with(|| prefix_sort_score(b).total_cmp(&prefix_sort_score(a)))
-    });
-
-    // Always place matching custom priority prefix words before English mixed candidates
-    for edge in prefix_edges.iter().filter(|e| e.custom_priority.is_some()) {
-        if final_candidates.len() >= max_candidates {
-            break;
-        }
-        if seen.insert(edge.word.clone()) {
-            final_candidates.push(Candidate {
-                text: edge.word.clone(),
-                consumed_keys: edge.end,
-                syllables: edge.syllables.clone(),
-                segments: vec![edge.word.clone()],
-                kind: CandidateKind::PrefixWord,
-                score: edge.base_score,
-            });
         }
     }
 
@@ -269,18 +298,28 @@ pub fn decode_with_custom(
         for eng in eng_candidates.iter().take(2) {
             if eng.text.eq_ignore_ascii_case(raw_keys) || key_len >= 3 {
                 if seen.insert(eng.text.clone()) {
-                    final_candidates.push(eng.clone());
+                    normal_candidates.push(eng.clone());
                 }
             }
         }
     }
 
-    for edge in prefix_edges.into_iter().filter(|e| e.custom_priority.is_none()) {
-        if final_candidates.len() >= max_candidates {
+    let mut normal_prefix_edges: Vec<&WordEdge> = all_prefix_edges
+        .iter()
+        .filter(|e| e.custom_priority.is_none())
+        .collect();
+    normal_prefix_edges.sort_by(|a, b| {
+        a.is_typo
+            .cmp(&b.is_typo)
+            .then_with(|| prefix_sort_score(b).total_cmp(&prefix_sort_score(a)))
+    });
+
+    for edge in normal_prefix_edges {
+        if normal_candidates.len() >= max_candidates {
             break;
         }
         if seen.insert(edge.word.clone()) {
-            final_candidates.push(Candidate {
+            normal_candidates.push(Candidate {
                 text: edge.word.clone(),
                 consumed_keys: edge.end,
                 syllables: edge.syllables.clone(),
@@ -294,12 +333,35 @@ pub fn decode_with_custom(
     // Add remaining English prefix completions
     if tone_filter.is_none() {
         for eng in eng_candidates {
-            if final_candidates.len() >= max_candidates {
+            if normal_candidates.len() >= max_candidates {
                 break;
             }
             if seen.insert(eng.text.clone()) {
-                final_candidates.push(eng);
+                normal_candidates.push(eng);
             }
+        }
+    }
+
+    // Merge normal system predictions with custom-pinned slots so each custom word lands at
+    // its configured 1..=9 candidate bar position (falling back gracefully if fewer normal
+    // candidates exist or when multiple custom words share a priority).
+    let mut final_candidates: Vec<Candidate> =
+        Vec::with_capacity(max_candidates.min(normal_candidates.len() + pinned_slots.len()));
+    let mut norm_iter = normal_candidates.into_iter().peekable();
+    let mut pin_iter = pinned_slots.into_iter().peekable();
+
+    while final_candidates.len() < max_candidates {
+        let cur_idx = final_candidates.len();
+        if let Some(&(target_idx, _)) = pin_iter.peek()
+            && (target_idx <= cur_idx || norm_iter.peek().is_none())
+        {
+            if let Some((_, cand)) = pin_iter.next() {
+                final_candidates.push(cand);
+            }
+        } else if let Some(cand) = norm_iter.next() {
+            final_candidates.push(cand);
+        } else {
+            break;
         }
     }
 
@@ -315,10 +377,16 @@ pub fn decode_with_custom(
         });
     }
 
-    let (best_segments, best_key_boundaries) = if let Some(hyp) = beams[key_len].first() {
+    let (best_segments, best_key_boundaries) = if let Some(first) = final_candidates.first() {
+        if let Some(hyp) = beams[key_len].first()
+            && hyp.words.concat() == first.text
+        {
+            (hyp.words.clone(), hyp.boundaries.clone())
+        } else {
+            (first.segments.clone(), vec![first.consumed_keys])
+        }
+    } else if let Some(hyp) = beams[key_len].first() {
         (hyp.words.clone(), hyp.boundaries.clone())
-    } else if let Some(first) = final_candidates.first() {
-        (first.segments.clone(), vec![first.consumed_keys])
     } else {
         (vec![raw_keys.to_string()], vec![key_len])
     };
@@ -559,6 +627,9 @@ fn emit_words_for_chain(
     let any_typo = chain.iter().any(|e| e.kind == SyllableMatchKind::Typo);
     let any_fuzzy = chain.iter().any(|e| e.kind == SyllableMatchKind::Fuzzy);
     let all_exact = !any_abbrev && !any_typo && !any_fuzzy;
+    // Only exact matches (and multi-char abbreviations like ㄊㄨㄐㄊ) are eligible for custom
+    // priority slot pinning so typo/fuzzy/1-char-abbrev guesses never hijack slots 1..=9 of other readings.
+    let allow_custom_pin = !any_typo && !any_fuzzy && (!any_abbrev || chain.len() >= 2);
     let chain_penalty: f32 = chain.iter().map(|e| e.penalty).sum();
     // For exact dictionary lookups starting at key index 0, fetch every matching homophone/word
     // so common characters (e.g. ㄐㄧ -> 雞) and rare characters are never truncated out of the candidate list.
@@ -588,11 +659,16 @@ fn emit_words_for_chain(
         // System dictionary lookup
         for entry in dict.lookup_syllables(&query_syls, limit) {
             let user_boost = user_dict.word_boost(entry.word, &entry.syllables);
-            let custom_prio = custom_dict.priority_for(entry.word, &entry.syllables);
-            let score = if let Some(cp) = custom_prio {
-                // Compress raw log_prob into a tiny tie-breaker so priority 1..=9 strictly dominates
+            let custom_prio = if allow_custom_pin {
+                custom_dict.priority_for(entry.word, &entry.syllables)
+            } else {
+                None
+            };
+            // Only Priority 1 overrides system Viterbi predictions; Priorities 2..=9 retain normal
+            // Viterbi scoring and are placed into their corresponding candidate bar slot (2..=9).
+            let score = if custom_prio == Some(1) {
                 let tie_breaker = entry.log_prob.clamp(-16.0, 0.0) * 0.03 + user_boost * 0.03;
-                custom_priority_boost(cp) + tie_breaker + chain_penalty + multi_char_bonus
+                custom_priority_boost(1) + tie_breaker + chain_penalty + multi_char_bonus
             } else {
                 entry.log_prob + chain_penalty + multi_char_bonus + user_boost
             };
@@ -616,9 +692,13 @@ fn emit_words_for_chain(
 
         // User-learned custom phrases / words
         for (word, syls, boost) in user_dict.lookup_syllables(&query_syls) {
-            let custom_prio = custom_dict.priority_for(&word, &syls);
-            let score = if let Some(cp) = custom_prio {
-                custom_priority_boost(cp) + boost * 0.03 + chain_penalty + multi_char_bonus
+            let custom_prio = if allow_custom_pin {
+                custom_dict.priority_for(&word, &syls)
+            } else {
+                None
+            };
+            let score = if custom_prio == Some(1) {
+                custom_priority_boost(1) + boost * 0.03 + chain_penalty + multi_char_bonus
             } else {
                 -6.5 + boost + chain_penalty + multi_char_bonus
             };
@@ -642,7 +722,12 @@ fn emit_words_for_chain(
 
         // Explicit custom priority words (including out-of-vocabulary custom phrases)
         for (word, syls, prio) in custom_dict.lookup_syllables(&query_syls) {
-            let score = custom_priority_boost(prio) - 0.15 + chain_penalty + multi_char_bonus;
+            let effective_prio = allow_custom_pin.then_some(prio);
+            let score = if effective_prio == Some(1) {
+                custom_priority_boost(1) - 0.15 + chain_penalty + multi_char_bonus
+            } else {
+                -11.0 + chain_penalty + multi_char_bonus
+            };
             record_word_edge(
                 out,
                 prefix_out.as_deref_mut(),
@@ -656,7 +741,7 @@ fn emit_words_for_chain(
                     is_abbrev: false,
                     is_fuzzy: any_fuzzy,
                     is_typo: any_typo,
-                    custom_priority: Some(prio),
+                    custom_priority: effective_prio,
                 },
             );
         }
@@ -679,10 +764,14 @@ fn emit_words_for_chain(
                 continue;
             }
             let user_boost = user_dict.word_boost(entry.word, &entry.syllables);
-            let custom_prio = custom_dict.priority_for(entry.word, &entry.syllables);
-            let score = if let Some(cp) = custom_prio {
+            let custom_prio = if allow_custom_pin {
+                custom_dict.priority_for(entry.word, &entry.syllables)
+            } else {
+                None
+            };
+            let score = if custom_prio == Some(1) {
                 let tie_breaker = entry.log_prob.clamp(-16.0, 0.0) * 0.03 + user_boost * 0.03;
-                custom_priority_boost(cp)
+                custom_priority_boost(1)
                     + tie_breaker
                     + chain_penalty
                     + extra_abbrev_pen
@@ -719,9 +808,13 @@ fn emit_words_for_chain(
             if !matches_full_parts {
                 continue;
             }
-            let custom_prio = custom_dict.priority_for(&word, &syls);
-            let score = if let Some(cp) = custom_prio {
-                custom_priority_boost(cp)
+            let custom_prio = if allow_custom_pin {
+                custom_dict.priority_for(&word, &syls)
+            } else {
+                None
+            };
+            let score = if custom_prio == Some(1) {
+                custom_priority_boost(1)
                     + boost * 0.03
                     + chain_penalty
                     + extra_abbrev_pen
@@ -758,8 +851,12 @@ fn emit_words_for_chain(
             if !matches_full_parts {
                 continue;
             }
-            let score =
-                custom_priority_boost(prio) - 0.15 + chain_penalty + extra_abbrev_pen + multi_char_bonus;
+            let effective_prio = allow_custom_pin.then_some(prio);
+            let score = if effective_prio == Some(1) {
+                custom_priority_boost(1) - 0.15 + chain_penalty + extra_abbrev_pen + multi_char_bonus
+            } else {
+                -11.0 + chain_penalty + extra_abbrev_pen + multi_char_bonus
+            };
             record_word_edge(
                 out,
                 prefix_out.as_deref_mut(),
@@ -773,7 +870,7 @@ fn emit_words_for_chain(
                     is_abbrev: true,
                     is_fuzzy: any_fuzzy,
                     is_typo: any_typo,
-                    custom_priority: Some(prio),
+                    custom_priority: effective_prio,
                 },
             );
         }
@@ -878,9 +975,15 @@ mod tests {
     }
 
     #[test]
-    fn custom_priority_orders_strictly_and_boosts_sentence() {
+    fn custom_priority_pins_to_corresponding_slots_without_overriding_system() {
         let mut b = DictBuilder::new();
         b.add_word("你", Syllable::parse_sequence("ㄋㄧˇ", true).unwrap(), 50000.0);
+        b.add_word("泥", Syllable::parse_sequence("ㄋㄧˇ", true).unwrap(), 20000.0);
+        b.add_word("妮", Syllable::parse_sequence("ㄋㄧˇ", true).unwrap(), 15000.0);
+        b.add_word("匿", Syllable::parse_sequence("ㄋㄧˇ", true).unwrap(), 12000.0);
+        b.add_word("膩", Syllable::parse_sequence("ㄋㄧˇ", true).unwrap(), 9000.0);
+        b.add_word("溺", Syllable::parse_sequence("ㄋㄧˇ", true).unwrap(), 7000.0);
+        b.add_word("睨", Syllable::parse_sequence("ㄋㄧˇ", true).unwrap(), 5000.0);
         b.add_word("妳", Syllable::parse_sequence("ㄋㄧˇ", true).unwrap(), 3000.0);
         b.add_word("擬", Syllable::parse_sequence("ㄋㄧˇ", true).unwrap(), 1000.0);
         b.add_word("旎", Syllable::parse_sequence("ㄋㄧˇ", true).unwrap(), 100.0);
@@ -891,31 +994,57 @@ mod tests {
 
         let mut user = UserDict::in_memory();
         let ni3 = Syllable::parse_sequence("ㄋㄧˇ", true).unwrap();
-        // Heavily train "你" in user_dict to confirm custom priority still wins
+        // Heavily train "你" in user_dict to confirm priority 1 still wins slot #1
         for _ in 0..50 {
             user.record_word("你", &ni3);
         }
 
+        let cfg = FuzzyConfig::default();
+        let keys = zhuyin_to_daqian_keys("ㄋㄧˇ", true);
+        let sent_keys = zhuyin_to_daqian_keys("ㄋㄧˇㄏㄠˇ", true);
+
+        // Case 1: Priority 3 only -> system predictions keep #1 and #2, custom word lands at #3
+        let mut custom_p3 = CustomDict::in_memory();
+        custom_p3.upsert("擬", &ni3, 3);
+        let res_p3 = decode_with_custom(&keys, &dict, &user, &custom_p3, None, &cfg, None, 10);
+        let texts_p3: Vec<&str> = res_p3.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts_p3[0], "你", "system #1 should stay at #1, got {texts_p3:?}");
+        assert_eq!(texts_p3[1], "泥", "system #2 should stay at #2, got {texts_p3:?}");
+        assert_eq!(texts_p3[2], "擬", "priority 3 should land at slot #3, got {texts_p3:?}");
+
+        // Priority 2..=9 must NOT hijack full-sentence Viterbi prediction (`你好` stays #1)
+        let mut custom_p2 = CustomDict::in_memory();
+        custom_p2.upsert("妳", &ni3, 2);
+        let sent_p2 = decode_with_custom(&sent_keys, &dict, &user, &custom_p2, None, &cfg, None, 10);
+        assert_eq!(
+            sent_p2.candidates[0].text, "你好",
+            "priority 2 must not override full-sentence system prediction"
+        );
+        assert_eq!(
+            sent_p2.candidates[1].text, "妳",
+            "priority 2 prefix word should appear at slot #2"
+        );
+
+        // Case 2: Multiple priorities (1, 5, 9) -> each lands at exact 1-based slot #1, #5, #9
         let mut custom = CustomDict::in_memory();
         custom.upsert("擬", &ni3, 5);
         custom.upsert("妳", &ni3, 1);
         custom.upsert("旎", &ni3, 9);
 
-        let cfg = FuzzyConfig::default();
-        let keys = zhuyin_to_daqian_keys("ㄋㄧˇ", true);
         let res = decode_with_custom(&keys, &dict, &user, &custom, None, &cfg, None, 10);
         let texts: Vec<&str> = res.candidates.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts[0], "妳", "priority 1 should be #1, got {texts:?}");
-        assert_eq!(texts[1], "擬", "priority 5 should be #2, got {texts:?}");
-        assert_eq!(texts[2], "旎", "priority 9 should be #3, got {texts:?}");
-        assert_eq!(texts[3], "你", "normal word should come after custom words, got {texts:?}");
+        assert_eq!(texts[1], "你", "system #1 should fill slot #2, got {texts:?}");
+        assert_eq!(texts[2], "泥", "system #2 should fill slot #3, got {texts:?}");
+        assert_eq!(texts[3], "妮", "system #3 should fill slot #4, got {texts:?}");
+        assert_eq!(texts[4], "擬", "priority 5 should land at slot #5, got {texts:?}");
+        assert_eq!(texts[8], "旎", "priority 9 should land at slot #9, got {texts:?}");
 
-        // Full-sentence continuous decoding should also pick 妳好 over 你好
-        let sent_keys = zhuyin_to_daqian_keys("ㄋㄧˇㄏㄠˇ", true);
+        // Priority 1 should still boost full-sentence continuous decoding (`妳好` over `你好`)
         let sent = decode_with_custom(&sent_keys, &dict, &user, &custom, None, &cfg, None, 10);
         assert_eq!(sent.candidates[0].text, "妳好");
 
-        // Out-of-vocabulary custom phrase + reverse lookup check
+        // Out-of-vocabulary custom phrase at Priority 2 -> system prediction `今天` stays #1, `金天社` lands at #2
         assert_eq!(
             dict.lookup_word_reading("妳好").unwrap(),
             Syllable::parse_sequence("ㄋㄧˇ ㄏㄠˇ", true).unwrap()
@@ -924,7 +1053,14 @@ mod tests {
         custom.upsert("金天社", &oov_syls, 2);
         let jt_keys = zhuyin_to_daqian_keys("ㄐㄧㄣㄊㄧㄢ", false);
         let jt = decode_with_custom(&jt_keys, &dict, &user, &custom, None, &cfg, None, 10);
-        assert_eq!(jt.candidates[0].text, "金天社");
+        assert_eq!(jt.candidates[0].text, "今天", "system prediction should stay #1 for priority 2 OOV");
+        assert_eq!(jt.candidates[1].text, "金天社", "priority 2 OOV should land at slot #2");
+
+        // Promoting OOV custom phrase to Priority 1 -> `金天社` takes #1, `今天` moves to #2
+        custom.upsert("金天社", &oov_syls, 1);
+        let jt1 = decode_with_custom(&jt_keys, &dict, &user, &custom, None, &cfg, None, 10);
+        assert_eq!(jt1.candidates[0].text, "金天社");
+        assert_eq!(jt1.candidates[1].text, "今天");
     }
 
     #[test]
@@ -1019,6 +1155,23 @@ mod tests {
             res_t1.candidates.len() >= 100,
             "1st-tone ㄐㄧ should keep all ~106 dictionary characters, got {}",
             res_t1.candidates.len()
+        );
+
+        // Pinning `雞` (ㄐㄧ) to Priority 3 must place it at slot #3 without hijacking #1/#2 or `手機`
+        let mut custom = CustomDict::in_memory();
+        let ji1 = Syllable::parse_sequence("ㄐㄧ", true).unwrap();
+        custom.upsert("雞", &ji1, 3);
+        let res_p3 = decode_with_custom("ru", &dict, &user, &custom, None, &cfg, None, 1024);
+        assert_eq!(res_p3.candidates[0].text, "機");
+        assert_eq!(res_p3.candidates[1].text, "及");
+        assert_eq!(res_p3.candidates[2].text, "雞");
+
+        let shouji_keys = zhuyin_to_daqian_keys("ㄕㄡㄐㄧ", false);
+        let res_shouji =
+            decode_with_custom(&shouji_keys, &dict, &user, &custom, None, &cfg, None, 1024);
+        assert_eq!(
+            res_shouji.candidates[0].text, "手機",
+            "priority 3 雞 must not hijack 手機 into 手雞"
         );
     }
 }

@@ -263,8 +263,8 @@ impl CandidateWindow {
 
         let current_state = inner.state.borrow().clone();
         if let Some(st) = current_state {
-            let (w_dip, h_dip) = if !st.visible && st.mode_toast.is_some() {
-                (152.0, 40.0)
+            let (w_dip, h_dip) = if !st.visible && let Some(toast) = st.mode_toast.as_deref() {
+                (toast_width_dip(toast), 40.0)
             } else {
                 compute_window_size(&st, scale)
             };
@@ -325,8 +325,8 @@ impl CandidateWindow {
         }
 
         let font_scale = inner.appearance.borrow().clamped_font_scale();
-        let (w_dip, h_dip) = if !state.visible && state.mode_toast.is_some() {
-            (152.0, 40.0)
+        let (w_dip, h_dip) = if !state.visible && let Some(toast) = state.mode_toast.as_deref() {
+            (toast_width_dip(toast), 40.0)
         } else {
             compute_window_size(state, font_scale)
         };
@@ -340,9 +340,41 @@ impl CandidateWindow {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
             let _ = UpdateWindow(self.hwnd);
             if !state.visible && state.mode_toast.is_some() {
-                let _ = SetTimer(Some(self.hwnd), TIMER_HIDE_TOAST, 900, None);
+                let _ = SetTimer(Some(self.hwnd), TIMER_HIDE_TOAST, 1100, None);
             }
         }
+    }
+
+    /// Show a transient floating toast near the current cursor position (e.g. after switching profiles from tray).
+    pub fn show_toast_at_cursor(&self, text: impl Into<String>, mode: InputMode) {
+        let inner = unsafe { &*self.inner_ptr };
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            *inner.caret_x.borrow_mut() = pt.x;
+            *inner.caret_y.borrow_mut() = pt.y;
+            *inner.caret_h.borrow_mut() = 24;
+            inner.caret_valid.set(true);
+        }
+        let toast_state = UiState {
+            visible: false,
+            mode,
+            locked_text: String::new(),
+            inline_preview: String::new(),
+            pending_zhuyin: String::new(),
+            raw_pending_keys: String::new(),
+            candidates: Vec::new(),
+            selected_index: 0,
+            page_offset: 0,
+            page_size: 9,
+            grid_expanded: false,
+            grid_cols: 5,
+            grid_rows: 4,
+            tone_filter: None,
+            punctuation_menu: false,
+            selecting: false,
+            mode_toast: Some(text.into()),
+        };
+        self.update_state(&toast_state);
     }
 
     pub fn hide(&self) {
@@ -467,6 +499,14 @@ impl Drop for CandidateWindow {
             drop(Box::from_raw(self.inner_ptr));
         }
     }
+}
+
+fn toast_width_dip(text: &str) -> f32 {
+    let content_w: f32 = text
+        .chars()
+        .map(|c| if c.is_ascii() { 8.5 } else { 15.0 })
+        .sum();
+    (content_w + 36.0).clamp(152.0, 340.0)
 }
 
 fn compute_window_size(state: &UiState, font_scale: f32) -> (f32, f32) {

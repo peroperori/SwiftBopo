@@ -2,7 +2,7 @@
 ; Can be compiled with `iscc installer\setup.iss` if Inno Setup 6 is installed.
 
 #define MyAppName "SwiftBopo輸入法"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "SwiftBopo Project"
 #define MyAppExeName "zhuyin-server.exe"
 

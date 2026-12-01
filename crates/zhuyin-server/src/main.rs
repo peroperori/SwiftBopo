@@ -17,14 +17,15 @@ use windows::Win32::System::Registry::{
     RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, HICON, HMENU, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
-    LR_SHARED, LoadIconW, LoadImageW, MB_ICONERROR, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    LR_SHARED, LoadIconW, LoadImageW, MB_ICONERROR, MB_OK, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetMenuDefaultItem,
     SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
@@ -53,6 +54,8 @@ const CMD_TOGGLE_FUZZY: usize = 1002;
 const CMD_TOGGLE_AUTOPAIR: usize = 1003;
 const CMD_SAVE_USER_DICT: usize = 1004;
 const CMD_EXIT: usize = 1099;
+const CMD_CUSTOM_PROFILE_BASE: usize = 2000;
+const CMD_CUSTOM_PROFILE_MAX: usize = 2999;
 
 #[derive(Parser)]
 #[command(
@@ -335,9 +338,12 @@ struct ServerApp {
 }
 
 fn build_settings_snapshot(engine: &ImeEngine) -> SettingsSnapshot {
+    let cd = engine.custom_dict();
     SettingsSnapshot {
         config: engine.config().clone(),
-        custom_words: engine.custom_dict().entries().to_vec(),
+        custom_profiles: cd.profiles().iter().map(|p| p.name.clone()).collect(),
+        active_custom_profile: cd.active_profile_index(),
+        custom_words: cd.entries().to_vec(),
         learned_word_count: engine.user_dict().word_count(),
         autostart_enabled: is_autostart_enabled(),
     }
@@ -699,7 +705,13 @@ fn main() -> Result<()> {
         SetWindowLongPtrW(tray_hwnd, GWLP_USERDATA, app_ptr as isize);
     }
 
-    register_tray_icon(tray_hwnd);
+    let initial_profile = unsafe { &*app_ptr }
+        .engine
+        .borrow()
+        .custom_dict()
+        .active_profile_name()
+        .to_string();
+    register_tray_icon(tray_hwnd, &initial_profile);
 
     // Spawn Named Pipe IPC listener threads for both the primary SwiftBopo pipe and the legacy
     // GboardZhuyinPcIpc alias so already-running apps with the pre-rename DLL mapped in memory
@@ -759,7 +771,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn dispatch_settings_actions(app: &ServerApp) {
+fn dispatch_settings_actions(hwnd: HWND, app: &ServerApp) {
     let actions = {
         let mut guard = match app.settings_action_queue.lock() {
             Ok(g) => g,
@@ -784,6 +796,104 @@ fn dispatch_settings_actions(app: &ServerApp) {
             }
             SettingsAction::SetAutostart(enable) => {
                 set_autostart_enabled(enable);
+                sync_settings_window(app);
+            }
+            SettingsAction::SwitchCustomProfile { index } => {
+                let active_name = {
+                    let mut eng = app.engine.borrow_mut();
+                    if !eng.custom_dict_mut().switch_profile(index) {
+                        continue;
+                    }
+                    let _ = eng.save_custom_dict();
+                    eng.custom_dict().active_profile_name().to_string()
+                };
+                update_tray_tooltip(hwnd, &active_name);
+                app.settings
+                    .set_custom_status(format!("✓ 已切換至設定檔「{}」", active_name));
+                sync_settings_window(app);
+            }
+            SettingsAction::CreateCustomProfile { name } => {
+                let res = {
+                    let mut eng = app.engine.borrow_mut();
+                    let r = eng.custom_dict_mut().create_profile(name);
+                    if r.is_ok() {
+                        let _ = eng.save_custom_dict();
+                    }
+                    r.map(|_| eng.custom_dict().active_profile_name().to_string())
+                };
+                match res {
+                    Ok(active_name) => {
+                        update_tray_tooltip(hwnd, &active_name);
+                        app.settings.set_custom_status(format!(
+                            "✓ 已新增並切換至設定檔「{}」",
+                            active_name
+                        ));
+                    }
+                    Err(e) => app.settings.set_custom_status(format!("⚠ {}", e)),
+                }
+                sync_settings_window(app);
+            }
+            SettingsAction::RenameCustomProfile { index, name } => {
+                let res = {
+                    let mut eng = app.engine.borrow_mut();
+                    let r = eng.custom_dict_mut().rename_profile(index, name);
+                    if r.is_ok() {
+                        let _ = eng.save_custom_dict();
+                    }
+                    r.map(|()| eng.custom_dict().active_profile_name().to_string())
+                };
+                match res {
+                    Ok(active_name) => {
+                        update_tray_tooltip(hwnd, &active_name);
+                        app.settings.set_custom_status(format!(
+                            "✓ 已將設定檔重新命名為「{}」",
+                            active_name
+                        ));
+                    }
+                    Err(e) => app.settings.set_custom_status(format!("⚠ {}", e)),
+                }
+                sync_settings_window(app);
+            }
+            SettingsAction::DuplicateCustomProfile { index } => {
+                let res = {
+                    let mut eng = app.engine.borrow_mut();
+                    let r = eng.custom_dict_mut().duplicate_profile(index);
+                    if r.is_ok() {
+                        let _ = eng.save_custom_dict();
+                    }
+                    r.map(|_| eng.custom_dict().active_profile_name().to_string())
+                };
+                match res {
+                    Ok(active_name) => {
+                        update_tray_tooltip(hwnd, &active_name);
+                        app.settings.set_custom_status(format!(
+                            "✓ 已複製並切換至設定檔「{}」",
+                            active_name
+                        ));
+                    }
+                    Err(e) => app.settings.set_custom_status(format!("⚠ {}", e)),
+                }
+                sync_settings_window(app);
+            }
+            SettingsAction::DeleteCustomProfile { index } => {
+                let res = {
+                    let mut eng = app.engine.borrow_mut();
+                    let r = eng.custom_dict_mut().delete_profile(index);
+                    if r.is_ok() {
+                        let _ = eng.save_custom_dict();
+                    }
+                    r.map(|removed| (removed, eng.custom_dict().active_profile_name().to_string()))
+                };
+                match res {
+                    Ok((removed, active_name)) => {
+                        update_tray_tooltip(hwnd, &active_name);
+                        app.settings.set_custom_status(format!(
+                            "✓ 已刪除設定檔「{}」，目前使用「{}」",
+                            removed, active_name
+                        ));
+                    }
+                    Err(e) => app.settings.set_custom_status(format!("⚠ {}", e)),
+                }
                 sync_settings_window(app);
             }
             SettingsAction::UpsertCustomWord {
@@ -995,7 +1105,15 @@ fn load_tray_icon() -> HICON {
     }
 }
 
-fn register_tray_icon(hwnd: HWND) {
+fn write_tray_tip(nid: &mut NOTIFYICONDATAW, active_profile: &str) {
+    let text = format!("SwiftBopo輸入法 — 詞庫：{}", active_profile);
+    let tip: Vec<u16> = text.encode_utf16().collect();
+    nid.szTip.fill(0);
+    let len = tip.len().min(nid.szTip.len() - 1);
+    nid.szTip[..len].copy_from_slice(&tip[..len]);
+}
+
+fn register_tray_icon(hwnd: HWND, active_profile: &str) {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -1005,11 +1123,23 @@ fn register_tray_icon(hwnd: HWND) {
         hIcon: load_tray_icon(),
         ..Default::default()
     };
-    let tip: Vec<u16> = "SwiftBopo輸入法 (背景核心)".encode_utf16().collect();
-    let len = tip.len().min(nid.szTip.len() - 1);
-    nid.szTip[..len].copy_from_slice(&tip[..len]);
+    write_tray_tip(&mut nid, active_profile);
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+fn update_tray_tooltip(hwnd: HWND, active_profile: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_TIP,
+        ..Default::default()
+    };
+    write_tray_tip(&mut nid, active_profile);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
 
@@ -1053,8 +1183,22 @@ fn ensure_user_tip_enabled() {
 }
 
 fn show_tray_menu(hwnd: HWND, app: &ServerApp) {
-    let mode = app.engine.borrow().mode();
-    let cfg = app.engine.borrow().config().clone();
+    let (mode, cfg, profiles, active_profile_idx, active_profile_name) = {
+        let eng = app.engine.borrow();
+        let cd = eng.custom_dict();
+        let profiles: Vec<(String, usize)> = cd
+            .profiles()
+            .iter()
+            .map(|p| (p.name.clone(), p.entries.len()))
+            .collect();
+        (
+            eng.mode(),
+            eng.config().clone(),
+            profiles,
+            cd.active_profile_index(),
+            cd.active_profile_name().to_string(),
+        )
+    };
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
@@ -1073,6 +1217,36 @@ fn show_tray_menu(hwnd: HWND, app: &ServerApp) {
             w!("目前模式：【英文】— 點擊切換為注音 (Shift)")
         };
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_INPUT_MODE, mode_label);
+
+        if let Ok(profile_submenu) = CreatePopupMenu() {
+            for (idx, (name, word_count)) in profiles.iter().enumerate() {
+                let cmd_id = CMD_CUSTOM_PROFILE_BASE + idx;
+                if cmd_id > CMD_CUSTOM_PROFILE_MAX {
+                    break;
+                }
+                let flag = if idx == active_profile_idx {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                };
+                let label: Vec<u16> = format!("{}（{} 詞）", name, word_count)
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
+                let _ = AppendMenuW(profile_submenu, flag, cmd_id, PCWSTR(label.as_ptr()));
+            }
+            let parent_label: Vec<u16> = format!("優先字詞設定檔：【{}】", active_profile_name)
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let _ = AppendMenuW(
+                menu,
+                MF_POPUP,
+                profile_submenu.0 as usize,
+                PCWSTR(parent_label.as_ptr()),
+            );
+        }
+
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let space_flag = if !cfg.space_as_first_tone {
             MF_CHECKED
@@ -1150,7 +1324,7 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         WM_SETTINGS_ACTION => {
             if !ptr.is_null() {
-                dispatch_settings_actions(unsafe { &*ptr });
+                dispatch_settings_actions(hwnd, unsafe { &*ptr });
             }
             LRESULT(0)
         }
@@ -1224,6 +1398,31 @@ unsafe extern "system" fn tray_wnd_proc(
                     CMD_EXIT => unsafe {
                         PostQuitMessage(0);
                     },
+                    cmd if (CMD_CUSTOM_PROFILE_BASE..=CMD_CUSTOM_PROFILE_MAX).contains(&cmd) => {
+                        let idx = cmd - CMD_CUSTOM_PROFILE_BASE;
+                        let switched = {
+                            let mut eng = app.engine.borrow_mut();
+                            if eng.custom_dict_mut().switch_profile(idx) {
+                                let _ = eng.save_custom_dict();
+                                Some((
+                                    eng.custom_dict().active_profile_name().to_string(),
+                                    eng.mode(),
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((active_name, mode)) = switched {
+                            update_tray_tooltip(hwnd, &active_name);
+                            app.ui
+                                .show_toast_at_cursor(format!("詞庫：{}", active_name), mode);
+                            app.settings.set_custom_status(format!(
+                                "✓ 已從系統匣切換至設定檔「{}」",
+                                active_name
+                            ));
+                            sync_settings_window(app);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1238,7 +1437,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 let app = unsafe { &*ptr };
                 if app.wm_taskbar_created != 0 && msg == app.wm_taskbar_created {
                     // Re-register tray icon if Explorer shell starts/restarts after zhuyin-server at boot
-                    register_tray_icon(hwnd);
+                    let active_name = app
+                        .engine
+                        .borrow()
+                        .custom_dict()
+                        .active_profile_name()
+                        .to_string();
+                    register_tray_icon(hwnd, &active_name);
                     return LRESULT(0);
                 }
             }
