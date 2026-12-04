@@ -39,7 +39,7 @@ use windows::core::{Interface, PCWSTR, w};
 use zip::ZipArchive;
 
 const APP_NAME: &str = "SwiftBopo輸入法";
-const APP_VERSION: &str = "1.2.0";
+const APP_VERSION: &str = "1.2.1";
 const APP_PUBLISHER: &str = "SwiftBopo Project";
 const REG_KEY_NAME: &str = "SwiftBopo";
 const DEFAULT_INSTALL_DIR: &str = r"C:\Program Files\SwiftBopo";
@@ -628,7 +628,7 @@ fn run_installer_gui() -> Result<()> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             INSTALLER_CLASS,
-            w!("SwiftBopo輸入法 v1.2.0 安裝精靈"),
+            w!("SwiftBopo輸入法 v1.2.1 安裝精靈"),
             WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

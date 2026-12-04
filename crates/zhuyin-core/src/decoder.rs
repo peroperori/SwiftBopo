@@ -308,9 +308,23 @@ pub fn decode_with_custom(
         .iter()
         .filter(|e| e.custom_priority.is_none())
         .collect();
+    // Prioritize complete exact matches of the full pending key buffer before fuzzy,
+    // abbreviated, partial-prefix, or typo matches — so typing an exact reading like `ㄙㄨㄟˋ`
+    // always surfaces `歲/碎/穗/遂` before partial or fuzzy prefixes (`四/絲/速/是/書/恕`).
+    let prefix_tier = |e: &WordEdge| -> u8 {
+        if e.is_typo {
+            if e.end == key_len { 4 } else { 5 }
+        } else if e.end == key_len {
+            if e.is_exact() { 0 } else { 1 }
+        } else if e.is_exact() {
+            2
+        } else {
+            3
+        }
+    };
     normal_prefix_edges.sort_by(|a, b| {
-        a.is_typo
-            .cmp(&b.is_typo)
+        prefix_tier(a)
+            .cmp(&prefix_tier(b))
             .then_with(|| prefix_sort_score(b).total_cmp(&prefix_sort_score(a)))
     });
 
@@ -400,11 +414,12 @@ pub fn decode_with_custom(
 
 fn prefix_sort_score(e: &WordEdge) -> f32 {
     let char_count = e.syllables.len() as f32;
-    // Gently favor longer exact words while letting very high-frequency single chars surface quickly
+    // Gently favor longer exact words & fuller key spans while letting high-frequency chars surface quickly
     let len_bonus = (char_count - 1.0) * 2.4;
+    let span_bonus = (e.end as f32) * 0.45;
     let abbrev_pen = if e.is_abbrev { -2.2 } else { 0.0 };
     let typo_pen = if e.is_typo { -3.5 } else { 0.0 };
-    e.base_score + len_bonus + abbrev_pen + typo_pen
+    e.base_score + len_bonus + span_bonus + abbrev_pen + typo_pen
 }
 
 fn build_english_candidates(raw_keys: &str, key_len: usize, dict: &BinaryDict) -> Vec<Candidate> {
@@ -630,6 +645,9 @@ fn emit_words_for_chain(
     // Only exact matches (and multi-char abbreviations like ㄊㄨㄐㄊ) are eligible for custom
     // priority slot pinning so typo/fuzzy/1-char-abbrev guesses never hijack slots 1..=9 of other readings.
     let allow_custom_pin = !any_typo && !any_fuzzy && (!any_abbrev || chain.len() >= 2);
+    // User habit memory should only boost exact/abbrev matches, never fuzzy or typo fallbacks,
+    // so frequently used fuzzy neighbors (e.g. 是/書/恕/睡) cannot outrank exact readings (e.g. ㄙㄨㄟˋ).
+    let allow_user_boost = !any_fuzzy && !any_typo;
     let chain_penalty: f32 = chain.iter().map(|e| e.penalty).sum();
     // For exact dictionary lookups starting at key index 0, fetch every matching homophone/word
     // so common characters (e.g. ㄐㄧ -> 雞) and rare characters are never truncated out of the candidate list.
@@ -657,8 +675,17 @@ fn emit_words_for_chain(
         }
 
         // System dictionary lookup
-        for entry in dict.lookup_syllables(&query_syls, limit) {
-            let user_boost = user_dict.word_boost(entry.word, &entry.syllables);
+        let dict_entries = dict.lookup_syllables(&query_syls, limit);
+        let mut seen_dict_words: HashSet<&str> = HashSet::new();
+        for entry in &dict_entries {
+            if allow_user_boost && user_dict.word_count() > 0 {
+                seen_dict_words.insert(entry.word);
+            }
+            let user_boost = if allow_user_boost {
+                user_dict.word_boost(entry.word, &entry.syllables)
+            } else {
+                0.0
+            };
             let custom_prio = if allow_custom_pin {
                 custom_dict.priority_for(entry.word, &entry.syllables)
             } else {
@@ -680,7 +707,7 @@ fn emit_words_for_chain(
                     _start: start,
                     end,
                     word: entry.word.to_string(),
-                    syllables: entry.syllables,
+                    syllables: entry.syllables.clone(),
                     base_score: score,
                     is_abbrev: false,
                     is_fuzzy: any_fuzzy,
@@ -690,34 +717,41 @@ fn emit_words_for_chain(
             );
         }
 
-        // User-learned custom phrases / words
-        for (word, syls, boost) in user_dict.lookup_syllables(&query_syls) {
-            let custom_prio = if allow_custom_pin {
-                custom_dict.priority_for(&word, &syls)
-            } else {
-                None
-            };
-            let score = if custom_prio == Some(1) {
-                custom_priority_boost(1) + boost * 0.03 + chain_penalty + multi_char_bonus
-            } else {
-                -6.5 + boost + chain_penalty + multi_char_bonus
-            };
-            record_word_edge(
-                out,
-                prefix_out.as_deref_mut(),
-                tone_filter,
-                WordEdge {
-                    _start: start,
-                    end,
-                    word,
-                    syllables: syls,
-                    base_score: score,
-                    is_abbrev: false,
-                    is_fuzzy: any_fuzzy,
-                    is_typo: any_typo,
-                    custom_priority: custom_prio,
-                },
-            );
+        // User-learned out-of-vocabulary phrases / words (自造詞).
+        // Skip words already emitted from `dict` above so their real `log_prob + user_boost`
+        // is never overwritten by an inflated flat baseline.
+        if allow_user_boost {
+            for (word, syls, boost) in user_dict.lookup_syllables(&query_syls) {
+                if seen_dict_words.contains(word.as_str()) {
+                    continue;
+                }
+                let custom_prio = if allow_custom_pin {
+                    custom_dict.priority_for(&word, &syls)
+                } else {
+                    None
+                };
+                let score = if custom_prio == Some(1) {
+                    custom_priority_boost(1) + boost * 0.03 + chain_penalty + multi_char_bonus
+                } else {
+                    -10.2 + boost + chain_penalty + multi_char_bonus
+                };
+                record_word_edge(
+                    out,
+                    prefix_out.as_deref_mut(),
+                    tone_filter,
+                    WordEdge {
+                        _start: start,
+                        end,
+                        word,
+                        syllables: syls,
+                        base_score: score,
+                        is_abbrev: false,
+                        is_fuzzy: any_fuzzy,
+                        is_typo: any_typo,
+                        custom_priority: custom_prio,
+                    },
+                );
+            }
         }
 
         // Explicit custom priority words (including out-of-vocabulary custom phrases)
@@ -751,7 +785,9 @@ fn emit_words_for_chain(
         let first_ids: Vec<u8> = chain.iter().map(|e| e.first_symbol_id).collect();
         let extra_abbrev_pen = if chain.len() == 1 { -2.4 } else { -0.4 };
 
-        for entry in dict.lookup_abbrev(&first_ids, limit) {
+        let dict_entries = dict.lookup_abbrev(&first_ids, limit);
+        let mut seen_dict_words: HashSet<&str> = HashSet::new();
+        for entry in &dict_entries {
             // Verify every non-abbrev syllable in the chain actually matches!
             let matches_full_parts = chain
                 .iter()
@@ -763,7 +799,14 @@ fn emit_words_for_chain(
             if !matches_full_parts {
                 continue;
             }
-            let user_boost = user_dict.word_boost(entry.word, &entry.syllables);
+            if allow_user_boost && user_dict.word_count() > 0 {
+                seen_dict_words.insert(entry.word);
+            }
+            let user_boost = if allow_user_boost {
+                user_dict.word_boost(entry.word, &entry.syllables)
+            } else {
+                0.0
+            };
             let custom_prio = if allow_custom_pin {
                 custom_dict.priority_for(entry.word, &entry.syllables)
             } else {
@@ -787,7 +830,7 @@ fn emit_words_for_chain(
                     _start: start,
                     end,
                     word: entry.word.to_string(),
-                    syllables: entry.syllables,
+                    syllables: entry.syllables.clone(),
                     base_score: score,
                     is_abbrev: true,
                     is_fuzzy: any_fuzzy,
@@ -797,47 +840,52 @@ fn emit_words_for_chain(
             );
         }
 
-        for (word, syls, boost) in user_dict.lookup_abbrev(&first_ids) {
-            let matches_full_parts = chain
-                .iter()
-                .zip(syls.iter())
-                .all(|(edge, &ds)| match edge.syllable {
-                    Some(qs) => ds.matches_query(qs),
-                    None => true,
-                });
-            if !matches_full_parts {
-                continue;
+        if allow_user_boost {
+            for (word, syls, boost) in user_dict.lookup_abbrev(&first_ids) {
+                if seen_dict_words.contains(word.as_str()) {
+                    continue;
+                }
+                let matches_full_parts = chain
+                    .iter()
+                    .zip(syls.iter())
+                    .all(|(edge, &ds)| match edge.syllable {
+                        Some(qs) => ds.matches_query(qs),
+                        None => true,
+                    });
+                if !matches_full_parts {
+                    continue;
+                }
+                let custom_prio = if allow_custom_pin {
+                    custom_dict.priority_for(&word, &syls)
+                } else {
+                    None
+                };
+                let score = if custom_prio == Some(1) {
+                    custom_priority_boost(1)
+                        + boost * 0.03
+                        + chain_penalty
+                        + extra_abbrev_pen
+                        + multi_char_bonus
+                } else {
+                    -10.2 + boost + chain_penalty + extra_abbrev_pen + multi_char_bonus
+                };
+                record_word_edge(
+                    out,
+                    prefix_out.as_deref_mut(),
+                    tone_filter,
+                    WordEdge {
+                        _start: start,
+                        end,
+                        word,
+                        syllables: syls,
+                        base_score: score,
+                        is_abbrev: true,
+                        is_fuzzy: any_fuzzy,
+                        is_typo: any_typo,
+                        custom_priority: custom_prio,
+                    },
+                );
             }
-            let custom_prio = if allow_custom_pin {
-                custom_dict.priority_for(&word, &syls)
-            } else {
-                None
-            };
-            let score = if custom_prio == Some(1) {
-                custom_priority_boost(1)
-                    + boost * 0.03
-                    + chain_penalty
-                    + extra_abbrev_pen
-                    + multi_char_bonus
-            } else {
-                -6.5 + boost + chain_penalty + extra_abbrev_pen + multi_char_bonus
-            };
-            record_word_edge(
-                out,
-                prefix_out.as_deref_mut(),
-                tone_filter,
-                WordEdge {
-                    _start: start,
-                    end,
-                    word,
-                    syllables: syls,
-                    base_score: score,
-                    is_abbrev: true,
-                    is_fuzzy: any_fuzzy,
-                    is_typo: any_typo,
-                    custom_priority: custom_prio,
-                },
-            );
         }
 
         for (word, syls, prio) in custom_dict.lookup_abbrev(&first_ids) {
@@ -1173,5 +1221,55 @@ mod tests {
             res_shouji.candidates[0].text, "手機",
             "priority 3 雞 must not hijack 手機 into 手雞"
         );
+    }
+
+    #[test]
+    fn exact_full_syllable_outranks_learned_partial_and_fuzzy_words() {
+        let dict_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/compiled/zhuyin.bin");
+        if !dict_path.exists() {
+            return;
+        }
+        let dict = BinaryDict::open_mmap(&dict_path).expect("open zhuyin.bin");
+        let mut user = UserDict::in_memory();
+
+        // Heavily train partial prefixes and fuzzy neighbors (`是`, `速`, `絲`, `恕`, `書`, `睡`, `四`, `位`)
+        for (word, zh) in [
+            ("是", "ㄕˋ"),
+            ("速", "ㄙㄨˋ"),
+            ("絲", "ㄙ"),
+            ("恕", "ㄕㄨˋ"),
+            ("書", "ㄕㄨ"),
+            ("睡", "ㄕㄨㄟˋ"),
+            ("四", "ㄙˋ"),
+            ("位", "ㄨㄟˋ"),
+        ] {
+            let syls = Syllable::parse_sequence(zh, true).unwrap();
+            for _ in 0..30 {
+                user.record_word(word, &syls);
+            }
+        }
+
+        let cfg = FuzzyConfig::default();
+        let keys = zhuyin_to_daqian_keys("ㄙㄨㄟˋ", true); // njo4
+        let res = decode(&keys, &dict, &user, None, &cfg, None, 1024);
+        let top10: Vec<&str> = res.candidates.iter().take(10).map(|c| c.text.as_str()).collect();
+
+        assert_eq!(
+            top10[0], "歲",
+            "exact full syllable ㄙㄨㄟˋ should put 歲 first, got {top10:?}"
+        );
+        for expected in ["歲", "碎", "穗", "遂"] {
+            assert!(
+                top10.contains(&expected),
+                "exact ㄙㄨㄟˋ match {expected} must appear in top 10, got {top10:?}"
+            );
+        }
+        for intruder in ["是", "速", "絲", "恕", "書", "睡"] {
+            assert!(
+                !top10.contains(&intruder),
+                "partial/fuzzy learned word {intruder} must not outrank exact ㄙㄨㄟˋ matches, got {top10:?}"
+            );
+        }
     }
 }

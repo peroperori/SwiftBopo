@@ -208,10 +208,12 @@ fn word_key(word: &str, syllables: &[Syllable]) -> String {
 
 fn compute_word_boost(count: f32, last_used_secs: u64, now_secs: u64) -> f32 {
     let age_days = now_secs.saturating_sub(last_used_secs) as f32 / 86_400.0;
-    // Gentle half-life (~30 days) for recency bonus, permanent log(count) floor
-    let recency = 1.6 * (-age_days / 30.0).exp();
-    let freq_term = (1.0 + count).ln() * 1.85;
-    (freq_term + recency).min(8.0)
+    // Gentle half-life (~30 days) for recency bonus, permanent log(count) floor.
+    // Bounded to +3.5 so habit memory reorders same-reading homophones smoothly without
+    // overriding exact syllable segmentation or exact full-span matches.
+    let recency = 0.9 * (-age_days / 30.0).exp();
+    let freq_term = (1.0 + count).ln() * 0.95;
+    (freq_term + recency).min(3.5)
 }
 
 fn now_epoch_secs() -> u64 {

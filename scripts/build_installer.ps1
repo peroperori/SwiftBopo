@@ -10,7 +10,7 @@ Set-Location $Root
 $DistDir = Join-Path $Root "dist"
 $StageDir = Join-Path $Root "target\installer_stage"
 $PayloadZip = Join-Path $Root "target\installer_payload.zip"
-$PortableZip = Join-Path $DistDir "SwiftBopo-v1.2.0-win64-portable.zip"
+$PortableZip = Join-Path $DistDir "SwiftBopo-v1.2.1-win64-portable.zip"
 $SetupExe = Join-Path $DistDir "SwiftBopo-Setup-x64.exe"
 
 if (-not (Test-Path "data\compiled\zhuyin.bin")) {

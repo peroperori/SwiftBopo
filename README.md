@@ -27,7 +27,7 @@
 - **標準安裝版（推薦）：`SwiftBopo-Setup-x64.exe`**
   1. 下載並雙擊執行 `SwiftBopo-Setup-x64.exe`（請同意系統管理員權限請求）。
   2. 點擊「安裝」，程式將自動完成詞庫安裝、Windows 輸入法註冊、開機自動啟動與開始功能表捷徑。
-- **免安裝綠色試用版：`SwiftBopo-v1.2.0-win64-portable.zip`**
+- **免安裝綠色試用版：`SwiftBopo-v1.2.1-win64-portable.zip`**
   - 無須系統管理員權限，也不會更動系統輸入法設定。解壓縮後直接雙擊 `zhuyin-sandbox.exe`，即可在獨立測試視窗中體驗完整打字、選字與主題外觀功能。
 
 ### 2. 切換與完整按鍵操作指南
@@ -108,7 +108,7 @@ cargo run --release -p zhuyin-sandbox -- cli
 .\scripts\build_installer.ps1
 ```
 
-產出位於 `dist\` 目錄（`SwiftBopo-Setup-x64.exe`、`SwiftBopo-v1.2.0-win64-portable.zip`、`SHA256SUMS.txt`）。安裝程式亦支援 `--silent` 與 `--uninstall` 參數。
+產出位於 `dist\` 目錄（`SwiftBopo-Setup-x64.exe`、`SwiftBopo-v1.2.1-win64-portable.zip`、`SHA256SUMS.txt`）。安裝程式亦支援 `--silent` 與 `--uninstall` 參數。
 
 ### 4. 開發者手動註冊 TSF 與熱更新（需系統管理員權限）
 
